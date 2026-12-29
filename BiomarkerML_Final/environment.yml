@@ -32,7 +32,6 @@ dependencies:
   - fonts-conda-ecosystem=1
   - fonts-conda-forge=1
   - fonttools=4.63.0
-  - fpdf=1.7.2
   - freetype=2.14.3
   - fribidi=1.0.16
   - fsspec=2026.6.0
@@ -233,6 +232,8 @@ dependencies:
       - decorator==5.3.1
       - easydev==0.13.3
       - executing==2.2.1
+      - flatbuffers==25.12.19
+      - fpdf2==2.9.0
       - gevent==26.5.0
       - grequests==0.7.0
       - h11==0.16.0
@@ -250,15 +251,20 @@ dependencies:
       - mdurl==0.1.2
       - mygene==3.2.2
       - numpy==2.3.5
+      - onnxruntime==1.32.0
       - parso==0.8.7
       - pexpect==4.9.0
       - platformdirs==4.10.0
       - pluggy==1.6.0
       - prompt-toolkit==3.0.52
+      - protobuf==7.36.2
       - psutil==7.2.2
       - ptyprocess==0.7.0
       - pure-eval==0.2.3
       - pygments==2.20.0
+      - pymupdf==2.2
+      - pymupdf-layout==2.2
+      - pymupdf4llm==2.2
       - pynndescent==0.6.0
       - pytest==9.1.1
       - pyvis==0.3.2
@@ -267,6 +273,7 @@ dependencies:
       - rich-click==1.9.8
       - soupsieve==2.8.4
       - stack-data==0.6.3
+      - tabulate==0.10.0
       - traitlets==5.15.1
       - umap-learn==0.5.12
       - url-normalize==3.0.0
@@ -275,4 +282,3 @@ dependencies:
       - xmltodict==0.14.2
       - zope-event==6.2
       - zope-interface==8.5
-prefix: /opt/conda/envs/biomarkerml

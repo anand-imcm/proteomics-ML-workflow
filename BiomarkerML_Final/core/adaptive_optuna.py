@@ -8,6 +8,7 @@ from typing import Any, Callable, Mapping
 
 import optuna
 from optuna.trial import TrialState
+from core.sample_feasibility import RegressionLossOutOfRange, StructuralInfeasibility
 
 
 MIN_VALID_COMPLETE_TRIALS = 50
@@ -254,20 +255,67 @@ def run_adaptive_study(
         study_id=study_id,
         outer_fold=outer_fold,
     )
-    study.optimize(
-        objective,
-        n_trials=MAX_TOTAL_ATTEMPTS,
-        n_jobs=1,
-        callbacks=[controller],
-        catch=catch,
-        show_progress_bar=show_progress_bar,
-    )
+    structural_trials = 0
+    structural_reasons = set()
+    range_trials = 0
+    range_reasons = set()
+
+    def checked_objective(trial):
+        nonlocal structural_trials, range_trials
+        try:
+            value = float(objective(trial))
+        except RegressionLossOutOfRange as exc:
+            range_trials += 1
+            range_reasons.add(str(exc))
+            trial.set_user_attr("biomarkerml_regression_range_exclusion", str(exc))
+            raise optuna.TrialPruned(str(exc)) from exc
+        except StructuralInfeasibility as exc:
+            if not str(exc).strip():
+                raise ValueError("Structural tuning exclusion requires an explicit reason.") from exc
+            structural_trials += 1
+            structural_reasons.add(str(exc))
+            trial.set_user_attr("biomarkerml_structural_exclusion", str(exc))
+            raise optuna.TrialPruned(str(exc)) from exc
+        if not math.isfinite(value):
+            raise ValueError(f"{task}/{model}/{study_scope}: non-finite tuning objective.")
+        return value
+
+    from core.preprocessing_cache import preprocessing_fit_scope
+
+    with preprocessing_fit_scope(f"{task}/{model}/{study_scope} tuning", inherit=True):
+        study.optimize(
+            checked_objective,
+            n_trials=MAX_TOTAL_ATTEMPTS,
+            n_jobs=1,
+            callbacks=[controller],
+            catch=catch,
+            show_progress_bar=show_progress_bar,
+        )
     report = controller.finalize(study)
+    report["StructurallyInfeasibleTrials"] = structural_trials
+    report["StructuralInfeasibilityReasons"] = sorted(structural_reasons)
+    all_structural = structural_trials > 0 and structural_trials == report["AttemptedTrials"]
+    range_limited = (range_trials > 0 and report["StopReason"] == INSUFFICIENT_VALID_TRIALS
+                     and range_trials + structural_trials + report["ValidCompleteTrials"] == report["AttemptedTrials"])
+    if range_trials:
+        report.update(RegressionRangeExcludedTrials=range_trials, RegressionRangeExclusionReasons=sorted(range_reasons))
+    if all_structural:
+        report["StopReason"] = "STRUCTURALLY_UNAVAILABLE"
+    elif range_limited:
+        report["StopReason"] = "REGRESSION_OBJECTIVE_UNAVAILABLE"
     study.set_user_attr("biomarkerml_adaptive_tuning", report)
     if provenance_path is not None:
         path = Path(provenance_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    if all_structural:
+        raise StructuralInfeasibility(f"{task}/{model}/{study_scope}: no feasible tuning candidate: "
+                                      + "; ".join(sorted(structural_reasons)))
+    if range_limited:
+        raise RegressionLossOutOfRange(
+            f"{task}/{model}/{study_scope}: only {report['ValidCompleteTrials']} valid tuning trials "
+            "within the budget after numerical/feasibility exclusions: " + "; ".join(sorted(range_reasons))
+        )
     if report["StopReason"] == INSUFFICIENT_VALID_TRIALS:
         raise InsufficientValidTrialsError(
             f"{task}/{model}/{study_scope} ({study_id}) exhausted {report['AttemptedTrials']} attempts "

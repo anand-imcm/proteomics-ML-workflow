@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from core.publication_utils import resolve_model_feature_selection
+from core.task_interfaces import resolve_models
 
 MODEL_ALIASES = {
     "NN_reg": "Neural_Network_reg",
@@ -17,7 +18,7 @@ VAE_MODELS = {"VAE_reg", "MLPVAE_reg"}
 
 
 def run_model(model: str, csv: str, prefix: str, feature_selection: str, imputation: str = "median", covariates=None, categorical_covariates=None) -> None:
-    normalized = next((choice for choice in list(MODEL_ALIASES) + list(VAE_MODELS) if model.casefold() == choice.casefold()), model)
+    normalized = resolve_models("regression", [model])[0]
     if normalized == "VAE_reg":
         from engines.deep_learning.Step2_VAE_MLP_reg import vae
 

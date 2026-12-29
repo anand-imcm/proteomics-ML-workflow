@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 try:
+    from .task_interfaces import CLASSIFICATION_MODELS as SUPPORTED_CLASSIFICATION_MODELS, REGRESSION_MODELS as SUPPORTED_REGRESSION_MODELS, resolve_models, validate_tabular_input
     from .runtime_warnings import run_with_runtime_output_filter
     from .execution_profile import PROFILE_CHOICES, cleanup_execution_cache, prepare_execution_profile
     from .overall_benchmark import run_overall_benchmark_task
@@ -37,6 +38,7 @@ try:
         run_regression_shap,
     )
 except ImportError:
+    from task_interfaces import CLASSIFICATION_MODELS as SUPPORTED_CLASSIFICATION_MODELS, REGRESSION_MODELS as SUPPORTED_REGRESSION_MODELS, resolve_models, validate_tabular_input
     from runtime_warnings import run_with_runtime_output_filter
     from execution_profile import PROFILE_CHOICES, cleanup_execution_cache, prepare_execution_profile
     from overall_benchmark import run_overall_benchmark_task
@@ -61,10 +63,10 @@ except ImportError:
     )
 
 
-CLASSIFICATION_MODELS = ["KNN", "RF", "NN", "SVM", "XGB", "PLSDA", "VAE", "LGBM", "LR", "MLPVAE", "GNB"]
-REGRESSION_MODELS = ["NN_reg", "RF_reg", "SVM_reg", "XGB_reg", "PLS_reg", "KNN_reg", "LGBM_reg", "VAE_reg", "MLPVAE_reg"]
-CLASSIFICATION_SHAP_MODELS = ["KNN", "RF", "NN", "SVM", "XGB", "PLSDA", "VAE", "LGBM", "LR", "MLPVAE", "GNB"]
-REGRESSION_SHAP_MODELS = ["NN_reg", "RF_reg", "SVM_reg", "XGB_reg", "PLS_reg", "KNN_reg", "LGBM_reg", "VAE_reg", "MLPVAE_reg"]
+CLASSIFICATION_MODELS = list(SUPPORTED_CLASSIFICATION_MODELS)
+REGRESSION_MODELS = list(SUPPORTED_REGRESSION_MODELS)
+CLASSIFICATION_SHAP_MODELS = CLASSIFICATION_MODELS.copy()
+REGRESSION_SHAP_MODELS = REGRESSION_MODELS.copy()
 PREPROCESSING_TUNING_SUFFIXES = {
     "umap": "_umap_optuna_study.json",
     "tsne": "_tsne_optuna_study.json",
@@ -80,6 +82,7 @@ STAGES = [
     "BiomarkerStability",
     "Consensus",
     "RecommendedBiomarkers",
+    "Coexpression",
     "PPI",
     "PDF",
 ]
@@ -96,6 +99,7 @@ class WorkflowState:
     stage_status: dict[str, tuple[str, str]] = field(default_factory=dict)
     stage_timing: dict[str, dict[str, str]] = field(default_factory=dict)
     preprocessing_tuning_artifacts: dict[str, Path] = field(default_factory=dict)
+    coexpression_artifact: Path | None = None
 
     @property
     def manifest_path(self) -> Path:
@@ -129,21 +133,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--imputation", choices=["median", "knn"], default="median", help="Fold-local biomarker imputation method.")
     parser.add_argument("--covariates", nargs="*", default=None, metavar="COLUMN", help="Optional adjustment predictors; off by default.")
     parser.add_argument("--categorical-covariates", nargs="*", default=None, metavar="COLUMN", help="Covariates to encode categorically, including numeric-coded categories.")
-    parser.add_argument("--models", nargs="*", default=None, help="Models to run. Defaults to all supported models for the selected task.")
+    parser.add_argument("--models", nargs="*", default=None, help="Models to run (case-insensitive exact names); defaults to all. Classification: " + ", ".join(CLASSIFICATION_MODELS) + "; regression: " + ", ".join(REGRESSION_MODELS) + ".")
     parser.add_argument("--run_shap", default="no", choices=["yes", "no"], help="Run protein-level SHAP and biomarker reliability.")
     parser.add_argument("--run_ppi", default="no", choices=["yes", "no"], help="Run PPI analysis from recommended biomarkers.")
     parser.add_argument("--profile", choices=PROFILE_CHOICES, default="balanced", help="Runtime execution profile.")
     parser.add_argument("--jobs", type=int, default=None, help="Parallel workers. Defaults to the selected execution profile.")
-    parser.add_argument("--seed", type=int, default=DEFAULT_RANDOM_STATE, help="Random seed.")
+    parser.add_argument("--seed", type=int, default=DEFAULT_RANDOM_STATE, help="Workflow/diagnostic RNG seed; predictive model CV, tuning and initialization retain fixed base seed 42.")
     parser.add_argument("--num_features", type=int, default=20, help="Top features for SHAP visualizations.")
     parser.add_argument("--species", type=int, default=9606, help="STRING species identifier for PPI.")
     parser.add_argument("--offline", action="store_true", help="Disable online annotation and STRING requests for PPI.")
     parser.add_argument("--top_n", type=int, default=100, help="Top recommended biomarkers used as PPI seeds.")
-    parser.add_argument("--score_threshold", type=int, default=400, help="STRING expanded-network confidence threshold.")
-    parser.add_argument("--combined_score_threshold", type=int, default=800, help="STRING standard-network confidence threshold.")
-    parser.add_argument("--correlation_method", default="spearman", choices=["spearman", "pearson"], help="Co-expression correlation method.")
+    parser.add_argument("--score_threshold", type=int, default=400, help="STRING request prefilter for expansion; combined_score_threshold remains the final edge threshold.")
+    parser.add_argument("--combined_score_threshold", type=int, default=800, help="Final STRING confidence threshold for both Standard and Expanded networks.")
+    parser.add_argument("--correlation_method", default="spearman", choices=["spearman", "pearson"], help="PPI only: candidate correlation method. Independent coexpression always uses signed Spearman.")
     parser.add_argument("--correlation_threshold", type=float, default=0.8, help="Co-expression absolute correlation threshold.")
-    parser.add_argument("--expanded_limit", type=int, default=5, help="Maximum expanded STRING interactors per seed.")
+    parser.add_argument("--expanded_limit", type=int, default=5, help="Legacy compatibility option; direct-only expansion retains all qualifying pairs without a count cap.")
     args = parser.parse_args()
     if any(arg == "--visualization_only" or arg.startswith("--visualization_only=") for arg in sys.argv[1:]):
         print("WARNING:\n\n--visualization_only is deprecated and will be removed in a future release.\n\nPlease use:\n\n--exploration_only")
@@ -151,17 +155,20 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    run_with_runtime_output_filter(_main)
+    from engines.ppi.protein_network import publication_annotation_run
+
+    with publication_annotation_run():
+        run_with_runtime_output_filter(_main)
 
 
 def _main() -> None:
     args = parse_args()
     _validate_workflow_args(args)
+    models = _resolve_models(args.task, args.models)
     resolved_prefix, run_dir = resolve_workflow_run_directory(args.outdir, args.prefix)
     args.prefix = resolved_prefix
     args.outdir = str(run_dir)
     print(f"Workflow output directory: {run_dir}")
-    models = _resolve_models(args.task, args.models)
     state = WorkflowState(args=args, prefix=resolved_prefix, models=models)
     try:
         run_execution_profile(state)
@@ -178,9 +185,10 @@ def _main() -> None:
         run_overall_benchmark(state)
         if args.run_shap == "no":
             skip_stage(state, "SHAP", "User requested --run_shap no.")
-            skip_stage(state, "BiomarkerStability", "SHAP was not requested.")
+            run_biomarker_stability(state)
             skip_stage(state, "Consensus", "SHAP was not requested.")
             skip_stage(state, "RecommendedBiomarkers", "SHAP was not requested.")
+            run_coexpression_stage(state)
             skip_stage(state, "PPI", "SHAP was not requested.")
             run_pdf(state, "basic_report.pdf")
             return
@@ -189,6 +197,7 @@ def _main() -> None:
         run_biomarker_stability(state)
         run_consensus(state)
         run_recommended_biomarkers(state)
+        run_coexpression_stage(state)
         if args.run_ppi == "no":
             skip_stage(state, "PPI", "User requested --run_ppi no.")
             run_pdf(state, "extended_report.pdf")
@@ -202,6 +211,7 @@ def _main() -> None:
 
 
 def _validate_workflow_args(args: argparse.Namespace) -> None:
+    validate_tabular_input(args.input, args.label, args.covariates, args.categorical_covariates, task=args.task)
     if args.exploration_only == "yes" and args.visualization == "no":
         raise SystemExit("--exploration_only requires --visualization yes.")
     if args.run_ppi == "yes" and args.run_shap == "no":
@@ -209,14 +219,10 @@ def _validate_workflow_args(args: argparse.Namespace) -> None:
 
 
 def _resolve_models(task: str, requested: list[str] | None) -> list[str]:
-    defaults = CLASSIFICATION_MODELS if task == "classification" else REGRESSION_MODELS
-    if not requested or requested == ["all"]:
-        return defaults.copy()
-    unknown = sorted(set(requested) - set(defaults))
-    if unknown:
-        allowed = ", ".join(defaults)
-        raise SystemExit(f"Unsupported {task} model(s): {', '.join(unknown)}. Allowed models: all, {allowed}")
-    return requested
+    models = resolve_models(task, requested, allow_all=True)
+    if len(models) != len(set(models)):
+        raise SystemExit("ERROR: Cannot schedule duplicate model identities or case aliases.")
+    return models
 
 
 def _prepare_profile(args: argparse.Namespace, models: list[str]):
@@ -257,8 +263,13 @@ def run_exploratory_analysis(state: WorkflowState) -> None:
 
 
 def run_prediction(state: WorkflowState) -> None:
-    def action() -> None:
-        _run_prediction(state.args, require_input_csv(state), state.prefix, state.models, workflow_jobs(state))
+    def action() -> str | None:
+        available = _run_prediction(state.args, require_input_csv(state), state.prefix, state.models, workflow_jobs(state))
+        if available is not None:
+            state.models = available
+            if not available:
+                return "No requested model produced a feasible OOF evaluation or final fit."
+        return None
 
     run_stage(state, "Prediction", action, f"{state.args.task.title()} prediction completed.")
 
@@ -273,6 +284,7 @@ def run_overall_benchmark(state: WorkflowState) -> None:
             feature_selection=state.args.feature_selection,
             jobs=workflow_jobs(state),
             seed=state.args.seed,
+            dataset=str(require_input_csv(state)),
         )
         run_overall_benchmark_task(ns)
 
@@ -283,9 +295,9 @@ def run_shap(state: WorkflowState) -> None:
     def action() -> None:
         state.shap_models = _run_shap(state.args, require_input_csv(state), state.prefix, state.models, workflow_jobs(state))
         if not state.shap_models:
-            raise RuntimeError("No SHAP-compatible predictive models were selected.")
+            return "No SHAP-compatible final fit or usable attribution is available."
 
-    run_stage(state, "SHAP", action, "Protein-level SHAP completed.")
+    run_stage(state, "SHAP", action, "Protein-level SHAP evidence prepared (computed or verified reuse).")
 
 
 def run_biomarker_stability(state: WorkflowState) -> None:
@@ -303,19 +315,14 @@ def run_biomarker_stability(state: WorkflowState) -> None:
 def run_consensus(state: WorkflowState) -> None:
     from engines.reliability.biomarker_reliability import run_consensus as compute_consensus
 
-    def action() -> None:
+    def action() -> str | None:
         prepare_reliability_inputs(state)
         with task_run_context(state.args.outdir, "biomarker_reliability") as workdir:
-            _clear_consensus_outputs(state.prefix, workdir)
-            compute_consensus(state.prefix, task=state.args.task)
+            consensus, _ = compute_consensus(state.prefix, task=state.args.task)
             _alias_reliability_outputs(state.prefix, workdir)
-
-    if len(state.models) <= 1:
-        with task_run_context(state.args.outdir, "biomarker_reliability") as workdir:
-            _clear_consensus_outputs(state.prefix, workdir)
-        print("Consensus Biomarkers skipped because only one predictive model was executed.")
-        skip_stage(state, "Consensus", "Only one predictive model was executed.")
-        return
+        if consensus.empty:
+            return "No usable attribution for the selected biomarker analysis; performance evidence was retained."
+        return None
     run_stage(state, "Consensus", action, "Consensus biomarkers completed.")
 
 
@@ -325,16 +332,45 @@ def run_recommended_biomarkers(state: WorkflowState) -> None:
     def action() -> None:
         prepare_reliability_inputs(state)
         with task_run_context(state.args.outdir, "biomarker_reliability") as workdir:
-            run_recommended(state.prefix)
+            run_recommended(state.prefix, task=state.args.task)
             write_publication_summary(state.prefix, task=state.args.task, input_csv=str(require_input_csv(state)))
             _alias_reliability_outputs(state.prefix, workdir)
 
     run_stage(state, "RecommendedBiomarkers", action, "Recommended biomarkers completed.")
 
 
-def run_ppi(state: WorkflowState) -> None:
+def run_coexpression_stage(state: WorkflowState) -> None:
+    from engines.coexpression import MEASURED_ALL_VS_ALL_LIMIT, run_coexpression
+
     def action() -> None:
-        _run_ppi_from_recommended(state.args, require_input_csv(state), state.prefix, workflow_jobs(state))
+        source = task_output_dir(state.args.outdir, "biomarker_reliability") / f"{state.prefix}_recommended_biomarkers.csv"
+        if not source.is_file():
+            excluded = {"SampleID", state.args.label, *(state.args.covariates or ())}
+            columns = pd.read_csv(state.args.input, nrows=0).columns
+            if sum(column not in excluded for column in columns) > MEASURED_ALL_VS_ALL_LIMIT:
+                return "Selected-protein coexpression requires available recommendation evidence."
+            source = None
+        outdir = task_output_dir(state.args.outdir, "coexpression")
+        run_coexpression(
+            state.args.input, source, label=state.args.label, prefix=state.prefix, outdir=outdir,
+            covariates=tuple(state.args.covariates or ()),
+            categorical_covariates=tuple(state.args.categorical_covariates or ()),
+            threshold=state.args.correlation_threshold,
+        )
+        state.coexpression_artifact = outdir / f"{state.prefix}_selected_coexpression_manifest.json"
+
+    run_stage(state, "Coexpression", action, "Selected-protein coexpression completed.")
+
+
+def run_ppi(state: WorkflowState) -> None:
+    from engines.ppi.protein_network import STRINGServiceUnavailable
+
+    def action() -> str | None:
+        try:
+            _run_ppi_from_recommended(state.args, require_input_csv(state), state.prefix, workflow_jobs(state))
+        except STRINGServiceUnavailable as exc:
+            return f"STRING service unavailable; no biological absence inferred. {exc}"
+        return None
 
     run_stage(state, "PPI", action, "PPI analysis completed.")
 
@@ -363,16 +399,17 @@ def run_stage(state: WorkflowState, stage: str, action, success_detail: str) -> 
     write_workflow_manifest(state)
     _print_stage_progress(stage, "RUNNING")
     try:
-        action()
-    except Exception as exc:
+        unavailable_reason = action()
+    except (Exception, SystemExit, KeyboardInterrupt) as exc:
         end_dt = datetime.now()
         state.stage_timing[stage] = {
             "StartTime": start_dt.isoformat(timespec="seconds"),
             "EndTime": end_dt.isoformat(timespec="seconds"),
             "ElapsedTime": _format_elapsed(time.perf_counter() - start_perf),
         }
-        _print_stage_progress(stage, "FAIL", detail=str(exc), elapsed=state.stage_timing[stage]["ElapsedTime"])
-        mark_stage(state, stage, "FAIL", str(exc))
+        detail = str(exc) or type(exc).__name__
+        _print_stage_progress(stage, "FAIL", detail=detail, elapsed=state.stage_timing[stage]["ElapsedTime"])
+        mark_stage(state, stage, "FAIL", detail)
         raise
     end_dt = datetime.now()
     state.stage_timing[stage] = {
@@ -380,6 +417,10 @@ def run_stage(state: WorkflowState, stage: str, action, success_detail: str) -> 
         "EndTime": end_dt.isoformat(timespec="seconds"),
         "ElapsedTime": _format_elapsed(time.perf_counter() - start_perf),
     }
+    if unavailable_reason:
+        _print_stage_progress(stage, "SKIPPED", detail=unavailable_reason, elapsed=state.stage_timing[stage]["ElapsedTime"])
+        mark_stage(state, stage, "SKIPPED", unavailable_reason)
+        return
     _print_stage_progress(stage, "PASS", detail=success_detail, elapsed=state.stage_timing[stage]["ElapsedTime"])
     mark_stage(state, stage, "PASS", success_detail)
 
@@ -417,7 +458,7 @@ def _print_stage_progress(stage: str, status: str, *, detail: str = "", elapsed:
 
 
 def skip_prediction_downstream(state: WorkflowState, detail: str) -> None:
-    for stage in ["Prediction", "OverallBenchmark", "SHAP", "BiomarkerStability", "Consensus", "RecommendedBiomarkers", "PPI"]:
+    for stage in ["Prediction", "OverallBenchmark", "SHAP", "BiomarkerStability", "Consensus", "RecommendedBiomarkers", "Coexpression", "PPI"]:
         skip_stage(state, stage, detail)
 
 
@@ -434,6 +475,9 @@ def require_input_csv(state: WorkflowState) -> Path:
 
 
 def prepare_reliability_inputs(state: WorkflowState) -> Path:
+    from core.overall_benchmark import benchmark_evidence_filenames
+    from core.publication_utils import stage_shap_evidence
+
     outdir = task_output_dir(state.args.outdir, "biomarker_reliability")
     stage_task_inputs(
         task_output_dir(state.args.outdir, state.args.task),
@@ -442,24 +486,34 @@ def prepare_reliability_inputs(state: WorkflowState) -> Path:
         patterns=(
             f"{state.prefix}_*_fold*_biomarkers.csv",
             f"{state.prefix}_*_outer_fold_metrics.csv",
+            f"{state.prefix}_*_final_validation_metrics.csv",
+            f"{state.prefix}_*_manifest.json",
             f"{state.prefix}_*_predictions.csv",
         ),
     )
-    stage_task_inputs(
+    stage_shap_evidence(
         task_output_dir(state.args.outdir, f"{state.args.task}_shap"),
         outdir,
         state.prefix,
-        patterns=(f"{state.prefix}_*_shap_values.csv",),
+        state.args.task,
+    )
+    stage_task_inputs(
+        task_output_dir(state.args.outdir, "overall_benchmark"),
+        outdir,
+        state.prefix,
+        patterns=benchmark_evidence_filenames(state.prefix, state.args.task),
     )
     _stage_source_input(require_input_csv(state), outdir)
     return outdir
 
 
 def _prepare_labeled_input(input_path: str, label: str, outdir: str, prefix: str) -> Path:
+    from core.data_contracts import read_identity_csv
+
     source = Path(input_path).resolve()
     if not source.exists():
         raise SystemExit(f"Input CSV not found: {source}")
-    df = pd.read_csv(source)
+    df = read_identity_csv(source, ("SampleID", label))
     if label not in df.columns:
         raise SystemExit(f"Label column '{label}' was not found in {source}.")
     if label != "Label":
@@ -474,6 +528,8 @@ def _prepare_labeled_input(input_path: str, label: str, outdir: str, prefix: str
 
 
 def write_workflow_manifest(state: WorkflowState) -> None:
+    from core.task_interfaces import GROUP_RECOMMENDATION_CONTRACT
+
     args = state.args
     rows = [
         {"RecordType": "Parameter", "Name": "Input", "Value": str(Path(args.input).resolve()), "Status": "", "Detail": ""},
@@ -490,9 +546,16 @@ def write_workflow_manifest(state: WorkflowState) -> None:
         {"RecordType": "Parameter", "Name": "CategoricalCovariates", "Value": ";".join(args.categorical_covariates or []), "Status": "", "Detail": "fold-local one-hot encoding"},
         {"RecordType": "Parameter", "Name": "Models", "Value": ";".join(state.models), "Status": "", "Detail": ""},
         {"RecordType": "Parameter", "Name": "RunSHAP", "Value": args.run_shap, "Status": "", "Detail": ""},
+        {"RecordType": "Parameter", "Name": "GroupRecommendationContract", "Value": GROUP_RECOMMENDATION_CONTRACT,
+         "Status": "", "Detail": "Required after RecommendedBiomarkers PASS, including empty results"},
         {"RecordType": "Parameter", "Name": "RunPPI", "Value": args.run_ppi, "Status": "", "Detail": ""},
+        {"RecordType": "Parameter", "Name": "AnnotationSpecies", "Value": getattr(args, "species", 9606), "Status": "", "Detail": "NCBI taxonomy identifier"},
         {"RecordType": "Parameter", "Name": "Profile", "Value": args.profile, "Status": "", "Detail": ""},
-        {"RecordType": "Parameter", "Name": "Seed", "Value": args.seed, "Status": "", "Detail": ""},
+        {"RecordType": "Parameter", "Name": "Seed", "Value": args.seed, "Status": "", "Detail": "Requested workflow/diagnostic RNG seed, not predictive CV/model seed"},
+        {"RecordType": "Parameter", "Name": "EffectiveModelBaseSeed", "Value": DEFAULT_RANDOM_STATE, "Status": "", "Detail": "Fixed predictive model/CV/tuning base seed"},
+        {"RecordType": "Parameter", "Name": "PPICorrelationMethod", "Value": getattr(args, "correlation_method", "spearman"), "Status": "", "Detail": "PPI candidate screening only"},
+        {"RecordType": "Parameter", "Name": "CoexpressionCorrelationMethod", "Value": "spearman", "Status": "", "Detail": "Independent signed Spearman analysis"},
+        {"RecordType": "Parameter", "Name": "ExpandedLimitApplied", "Value": False, "Status": "", "Detail": "Legacy count limit is not applied by direct-only expansion"},
     ]
     manifest_json = state.manifest_path.with_suffix(".json")
     tuning_references = [
@@ -506,6 +569,12 @@ def write_workflow_manifest(state: WorkflowState) -> None:
             "Value": ";".join(tuning_references),
             "Status": "",
             "Detail": "Explicit current-run adaptive-tuning records",
+        })
+    if state.coexpression_artifact is not None:
+        rows.append({
+            "RecordType": "Parameter", "Name": "CoexpressionManifest",
+            "Value": os.path.relpath(state.coexpression_artifact, start=manifest_json.parent),
+            "Status": "", "Detail": "Explicit current-run coexpression record",
         })
     for stage in STAGES:
         status, detail = state.stage_status.get(stage, ("PENDING", ""))
@@ -549,43 +618,42 @@ def write_workflow_manifest(state: WorkflowState) -> None:
 
 
 def _run_visualization(args: argparse.Namespace, input_csv: Path, prefix: str, jobs: int) -> dict[str, Path]:
-    from engines.preprocessing.Step1_Preprocessing import perform_dimensionality_reduction
+    from engines.preprocessing.Step1_Preprocessing import _run_exploratory_method
 
     warnings: list[dict[str, str]] = []
-    completed = 0
     tuning_artifacts: dict[str, Path] = {}
-    _write_exploratory_summaries(input_csv, args.outdir, prefix)
+    covariates = getattr(args, "covariates", None)
+    categorical_covariates = getattr(args, "categorical_covariates", None)
+    _write_exploratory_summaries(input_csv, args.outdir, prefix, covariates, categorical_covariates, task=args.task)
     with task_run_context(args.outdir, "preprocess"):
         for method in ["pca", "kpca", "tsne", "umap"]:
-            try:
-                study_artifact = perform_dimensionality_reduction(
-                    str(input_csv),
-                    prefix,
-                    method=method,
-                    dims=3,
-                    standardize=True,
-                    random_state=args.seed,
-                )
-                if study_artifact is not None:
-                    tuning_artifacts[method] = Path(study_artifact)
-                completed += 1
-            except Exception as exc:
-                message = f"{method.upper()} visualization skipped: {exc}"
-                print(f"WARNING: {message}")
-                warnings.append({"Method": method, "Status": "Skipped", "Reason": str(exc)})
+            status, study_artifact = _run_exploratory_method(
+                str(input_csv), prefix, method=method, dims=3, standardize=True,
+                random_state=args.seed, task_type=args.task, covariates=covariates,
+                categorical_covariates=categorical_covariates,
+            )
+            if study_artifact is not None:
+                tuning_artifacts[method] = Path(study_artifact)
+            if status["Status"] == "Skipped":
+                print(f"WARNING: {method.upper()} visualization skipped: {status['Reason']}")
+                warnings.append(status)
         if warnings:
             pd.DataFrame(warnings).to_csv(f"{prefix}_exploratory_warnings.csv", index=False)
-    if completed == 0:
-        raise SystemExit("Exploratory analysis failed for every requested method.")
     return tuning_artifacts
 
 
-def _write_exploratory_summaries(input_csv: Path, outdir: str, prefix: str) -> None:
+def _write_exploratory_summaries(input_csv: Path, outdir: str, prefix: str,
+                                 covariates=None, categorical_covariates=None, *, task: str | None = None) -> None:
+    from core.data_contracts import _plot_missingness_landscape, read_identity_csv, resolve_feature_roles
+
     configure_publication_plots()
     import matplotlib.pyplot as plt
 
-    df = pd.read_csv(input_csv)
-    feature_df = df.drop(columns=["Label"], errors="ignore").select_dtypes(include=[np.number])
+    identities = ("SampleID", "Label") if task == "classification" else ("SampleID",)
+    df = read_identity_csv(input_csv, identities)
+    roles = resolve_feature_roles(df, target="Label", identifier="SampleID", covariates=covariates,
+                                  categorical_covariates=categorical_covariates)
+    feature_df = df.loc[:, list(roles.biomarkers)].select_dtypes(include=[np.number])
     workdir = task_output_dir(outdir, "preprocess")
     df.describe(include="all").transpose().to_csv(workdir / f"{prefix}_dataset_summary.csv")
     missing = pd.DataFrame(
@@ -596,6 +664,12 @@ def _write_exploratory_summaries(input_csv: Path, outdir: str, prefix: str) -> N
         }
     )
     missing.to_csv(workdir / f"{prefix}_missing_value_summary.csv", index=False)
+    biomarker_missing = missing.loc[missing["Feature"].isin(roles.biomarkers)].rename(
+        columns={"MissingFraction": "OverallMissingRate"},
+    )
+    if not biomarker_missing.empty:
+        biomarker_missing.to_csv(workdir / f"{prefix}_missingness_landscape.csv", index=False)
+        _plot_missingness_landscape(biomarker_missing, str(workdir / f"{prefix}_missingness_landscape.png"))
     if feature_df.empty:
         return
 
@@ -643,10 +717,10 @@ def _write_exploratory_summaries(input_csv: Path, outdir: str, prefix: str) -> N
         plt.close(fig)
 
     heatmap_df, subset_used = _select_correlation_features(feature_df)
-    corr = heatmap_df.corr(method="spearman").fillna(0.0)
-    display = corr
+    display = _overview_spearman(heatmap_df)
     fig, ax = plt.subplots(figsize=(7.2, 6.2))
-    image = ax.imshow(display, cmap="vlag" if _has_colormap("vlag") else "coolwarm", vmin=-1, vmax=1, aspect="auto")
+    cmap = plt.get_cmap("vlag" if _has_colormap("vlag") else "coolwarm").with_extremes(bad="#E5E7EB")
+    image = ax.imshow(display, cmap=cmap, vmin=-1, vmax=1, aspect="auto")
     step = max(1, int(np.ceil(display.shape[0] / 24)))
     ticks = np.arange(0, display.shape[0], step)
     ax.set_xticks(ticks)
@@ -658,11 +732,20 @@ def _write_exploratory_summaries(input_csv: Path, outdir: str, prefix: str) -> N
         if subset_used
         else f"{display.shape[0]} numeric features shown"
     )
-    _set_overview_title(fig, ax, "Correlation Heatmap", subtitle)
+    _set_overview_title(fig, ax, "Correlation Heatmap", f"{subtitle}; grey = undefined")
     fig.colorbar(image, ax=ax, fraction=0.046, pad=0.04, label="Spearman r")
     fig.tight_layout(rect=[0, 0, 1, 0.95])
     fig.savefig(workdir / f"{prefix}_correlation_heatmap.png")
     plt.close(fig)
+
+
+def _overview_spearman(features: pd.DataFrame) -> pd.DataFrame:
+    corr = features.corr(method="spearman", min_periods=2)
+    # Pandas can report a diagonal of one even for a constant feature.
+    undefined = features.columns[features.nunique(dropna=True).lt(2)]
+    corr.loc[undefined, :] = np.nan
+    corr.loc[:, undefined] = np.nan
+    return corr
 
 
 def _set_overview_title(fig, ax, title: str, subtitle: str) -> None:
@@ -756,7 +839,7 @@ def _has_colormap(name: str) -> bool:
         return False
 
 
-def _run_prediction(args: argparse.Namespace, input_csv: Path, prefix: str, models: list[str], jobs: int) -> None:
+def _run_prediction(args: argparse.Namespace, input_csv: Path, prefix: str, models: list[str], jobs: int) -> list[str] | None:
     ns = SimpleNamespace(
         input=str(input_csv),
         prefix=prefix,
@@ -771,9 +854,9 @@ def _run_prediction(args: argparse.Namespace, input_csv: Path, prefix: str, mode
         categorical_covariates=args.categorical_covariates,
     )
     if args.task == "classification":
-        run_classification(ns)
+        return run_classification(ns)
     else:
-        run_regression(ns)
+        return run_regression(ns)
 
 
 def _run_shap(args: argparse.Namespace, input_csv: Path, prefix: str, models: list[str], jobs: int) -> list[str]:
@@ -796,32 +879,13 @@ def _run_shap(args: argparse.Namespace, input_csv: Path, prefix: str, models: li
         offline=args.offline,
     )
     if args.task == "classification":
-        run_classification_shap(ns)
+        fitted = run_classification_shap(ns)
     else:
-        run_regression_shap(ns)
+        fitted = run_regression_shap(ns)
+    if not fitted:
+        return []
     _stage_source_input(input_csv, task_output_dir(args.outdir, "classification_shap" if args.task == "classification" else "regression_shap"))
-    return shap_models
-
-
-def _clear_consensus_outputs(prefix: str, workdir: Path) -> None:
-    for suffix in [
-        "consensus_biomarkers.csv",
-        "consensus_biomarker_summary.csv",
-        "consensus_model_candidates.csv",
-        "consensus_candidate_model_metrics.csv",
-        "consensus_biomarker_ranking.png",
-        "consensus_biomarker_ranking.pdf",
-        "consensus_biomarker_ranking.tiff",
-        "consensus_frequency_plot.png",
-        "consensus_frequency_plot.pdf",
-        "consensus_frequency_plot.tiff",
-    ]:
-        path = workdir / f"{prefix}_{suffix}"
-        if path.exists():
-            path.unlink()
-        alias = workdir / suffix
-        if alias.exists():
-            alias.unlink()
+    return fitted
 
 
 def _run_ppi_from_recommended(args: argparse.Namespace, input_csv: Path, prefix: str, jobs: int) -> None:
@@ -833,32 +897,32 @@ def _run_ppi_from_recommended(args: argparse.Namespace, input_csv: Path, prefix:
     recommended_source = reliability_dir / f"{prefix}_recommended_biomarkers.csv"
     if not recommended_source.exists():
         raise SystemExit("Canonical recommended-biomarker input is required before PPI can run.")
-    recommended_target = outdir / recommended_source.name
-    if recommended_target.exists() and recommended_target.resolve() != recommended_source.resolve():
-        recommended_target.unlink()
-    if recommended_target.resolve() != recommended_source.resolve():
-        shutil.copy2(recommended_source, recommended_target)
     _stage_source_input(input_csv, outdir)
     with task_run_context(args.outdir, "ppi") as workdir:
-        _remove_direct_consensus_ppi_inputs(prefix, workdir)
-        pattern = _write_recommended_ppi_importance(prefix, workdir, args.task)
         ns = SimpleNamespace(
             score_thresholdHere=args.score_threshold,
             combined_score_thresholdHere=args.combined_score_threshold,
             SHAPthresh=args.top_n,
-            patternChosen=pattern,
+            patternChosen="recommended_ppi_importance_values.csv",
             converProId="TRUE",
             proteinExpFile=str(input_csv),
+            recommended_path=str(recommended_source.resolve()),
+            annotation_root=str(workdir.parent),
+            task=args.task,
+            label="Label",
             CorMethod=args.correlation_method,
             CorThreshold=args.correlation_threshold,
             prefix=prefix,
             species=args.species,
             offline=args.offline,
             expanded_limit=args.expanded_limit,
+            covariates=getattr(args, "covariates", None) or [],
             jobs=jobs,
+            _ppi_aliases=True,
+            _ppi_ignore_inputs=(f"{prefix}_consensus_biomarkers.csv", "consensus_biomarkers.csv"),
         )
+        ns._prepare_ppi_stage = lambda stage: _write_recommended_ppi_importance(stage, args.task, ns)
         run_network(ns)
-        _alias_ppi_outputs(prefix, workdir)
 
 
 def _remove_direct_consensus_ppi_inputs(prefix: str, workdir: Path) -> None:
@@ -868,39 +932,10 @@ def _remove_direct_consensus_ppi_inputs(prefix: str, workdir: Path) -> None:
             path.unlink()
 
 
-def _write_recommended_ppi_importance(prefix: str, workdir: Path, task: str) -> str:
-    source = workdir / f"{prefix}_recommended_biomarkers.csv"
-    if not source.exists():
-        raise SystemExit("Recommended biomarkers are required before PPI can run.")
-    df = pd.read_csv(source)
-    if "FeatureRole" in df.columns:
-        df = df.loc[df["FeatureRole"].astype(str).str.upper().eq("BIOMARKER")].copy()
-    if df.empty:
-        raise SystemExit("Recommended-biomarker PPI input contains no biomarker-role features.")
-    feature_col = "Protein" if "Protein" in df.columns else "Feature" if "Feature" in df.columns else None
-    if feature_col is None:
-        raise SystemExit("Recommended biomarkers must contain a Protein or Feature column.")
-    score_col = next((col for col in ["RecommendedBiomarkerScore", "ConfidenceScore", "MeanImportance", "MeanSHAP"] if col in df.columns), None)
-    if score_col is None:
-        raise SystemExit("Recommended biomarkers must contain a score column for PPI seeding.")
-    out = pd.DataFrame(
-        {
-            "Feature": df[feature_col].astype(str),
-            "ImportanceValue": pd.to_numeric(df[score_col], errors="coerce").fillna(0.0),
-            "Model": "RecommendedBiomarkers",
-            "Task": task,
-            "FeatureSource": "recommended_biomarkers",
-            "Fold": "Full",
-            "ClassName": "Global",
-            "IsProteinLevel": True,
-            "ImportanceType": "RecommendedBiomarkerScore",
-            "Importance_Source": "recommended_biomarker_score",
-            "FeatureRole": "BIOMARKER",
-        }
-    )
-    filename = f"{prefix}_recommended_ppi_importance_values.csv"
-    out.to_csv(workdir / filename, index=False)
-    return "recommended_ppi_importance_values.csv"
+def _write_recommended_ppi_importance(workdir: Path, task: str, ppi_args: SimpleNamespace) -> None:
+    from engines.ppi.protein_network import _prepare_recommended_ppi_importance
+
+    _prepare_recommended_ppi_importance(workdir, ppi_args, task)
 
 
 def _build_adaptive_report(

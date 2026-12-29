@@ -3,8 +3,6 @@ import random
 from pathlib import Path
 import pandas as pd
 import numpy as np
-from sklearn.model_selection import KFold, train_test_split, StratifiedKFold
-from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 from sklearn.preprocessing import StandardScaler
 from sklearn.base import BaseEstimator, RegressorMixin
 import warnings
@@ -14,11 +12,18 @@ import torch.nn as nn
 import torch.optim as optim
 import optuna
 import joblib
+from core.data_contracts import neural_validation_plan
 
 SCRIPT_ROOT = str(Path(__file__).resolve().parents[1])
 if SCRIPT_ROOT not in sys.path:
     sys.path.insert(0, SCRIPT_ROOT)
-from core.data_contracts import RoleAwarePreprocessor, modeling_frame, resolve_feature_roles, write_missingness_qc, write_reproducibility_manifest, imputation_fallback_reasons
+from core.sample_feasibility import regression_cv, regression_oof_scores, regression_validation_split, training_loader_options, StructuralInfeasibility, neural_regression_tuning_splits
+from core.sample_feasibility import regression_target_dispersion, regression_validation_loss, summarize_fold_metric
+from core.sample_feasibility import (
+    RegressionLossOutOfRange, fit_unavailability, neural_regression_mse, neural_regression_optimizer_step,
+    neural_regression_targets, validate_neural_regression_checkpoint,
+)
+from core.data_contracts import RoleAwarePreprocessor, modeling_frame, resolve_feature_roles, write_missingness_qc, write_reproducibility_manifest, imputation_fallback_reasons, evaluation_coverage, write_fold_prediction_evidence, optional_fold_biomarkers, feasible_neural_preprocessing_splits, fit_neural_preprocessor
 from core.adaptive_optuna import run_adaptive_study, tolerance_for_objective
 from core.publication_utils import (
     DEFAULT_RANDOM_STATE,
@@ -26,7 +31,7 @@ from core.publication_utils import (
     configure_publication_plots,
     SuppressOutput,
     EarlyStopping,
-    plot_metric_bars,
+    write_regression_evaluation,
     plot_observed_predicted,
     plot_regression_nested_cv,
     plot_residuals,
@@ -35,6 +40,7 @@ from core.publication_utils import (
     estimator_importance_with_source,
     generate_training_size_curve,
     write_training_history,
+    portable_neural_inference,
 )
 
 configure_publication_plots()
@@ -67,7 +73,6 @@ def set_seed(seed=DEFAULT_RANDOM_STATE):
 
 set_seed()
 
-warnings.filterwarnings('ignore')
 
 class ConditionalNorm(nn.Module):
     def __init__(self, units, use_batchnorm):
@@ -208,7 +213,7 @@ class VAE_MLP(BaseEstimator, RegressorMixin):
         self.vae_optimizer = optim.Adam(self.vae.parameters(), lr=self.vae_learning_rate, weight_decay=0.0)
         self.vae_scheduler = optim.lr_scheduler.ReduceLROnPlateau(self.vae_optimizer, mode='min', factor=0.5,
                                                                   patience=max(1, self.vae_patience // 3),
-                                                                  min_lr=1e-6, verbose=False)
+                                                                  min_lr=1e-6)
 
     def _create_mlp(self):
         self.mlp_model = MLPRegressorTorch(
@@ -223,21 +228,26 @@ class VAE_MLP(BaseEstimator, RegressorMixin):
                                         weight_decay=self.mlp_weight_decay)
         self.mlp_scheduler = optim.lr_scheduler.ReduceLROnPlateau(self.mlp_optimizer, mode='min', factor=0.5,
                                                                   patience=max(1, self.mlp_patience // 3),
-                                                                  min_lr=1e-6, verbose=False)
+                                                                  min_lr=1e-6)
 
-    def fit(self, X, y):
+    def fit(self, X, y, *, validation_plan=None):
+        y = neural_regression_targets(y)
+        if len(X) != len(y):
+            raise ValueError("Neural fitting requires aligned feature and target samples.")
         use_batchnorm = self.use_batchnorm
         self._create_vae()
         self.training_history_ = []
         # VAE train/val split
-        X_train_vae, X_val_vae, _, _ = train_test_split(X, y, test_size=0.2, random_state=DEFAULT_RANDOM_STATE)
+        train, valid = neural_validation_plan(y, task="regression",
+                                              random_state=DEFAULT_RANDOM_STATE, plan=validation_plan)
+        self.internal_training_indices_ = train.copy()
+        self.internal_validation_indices_ = valid.copy()
+        X_train_vae, X_val_vae = np.asarray(X)[train], np.asarray(X)[valid]
         X_train_vae_tensor = torch.from_numpy(X_train_vae).float().to(self.device)
         X_val_vae_tensor = torch.from_numpy(X_val_vae).float().to(self.device)
         train_ds_vae = torch.utils.data.TensorDataset(X_train_vae_tensor)
         val_ds_vae = torch.utils.data.TensorDataset(X_val_vae_tensor)
-        vae_train_batch_size = min(self.batch_size, max(1, len(X_train_vae)))
-        train_loader_vae = torch.utils.data.DataLoader(train_ds_vae, batch_size=vae_train_batch_size,
-                                                       shuffle=True, drop_last=True)
+        train_loader_vae = torch.utils.data.DataLoader(train_ds_vae, **training_loader_options(len(X_train_vae), self.batch_size, self.vae))
         val_loader_vae = torch.utils.data.DataLoader(val_ds_vae, batch_size=self.batch_size,
                                                      shuffle=False, drop_last=False)
 
@@ -260,9 +270,9 @@ class VAE_MLP(BaseEstimator, RegressorMixin):
                 x_recon, z_mean, z_log_var = self.vae(x_batch)
                 recon_loss, kl_loss = self.vae.loss_components(x_batch, x_recon, z_mean, z_log_var)
                 loss = recon_loss + beta_eff * kl_loss
-                loss.backward()
-                self.vae_optimizer.step()
-                train_loss_sum += loss.item()
+                value = loss.item()
+                neural_regression_optimizer_step(self.vae_optimizer, loss, value, context="VAE regression reconstruction")
+                train_loss_sum += value
                 n_train += x_batch.size(0)
             train_loss_avg = train_loss_sum / max(1, n_train)
 
@@ -279,6 +289,8 @@ class VAE_MLP(BaseEstimator, RegressorMixin):
                     val_loss_sum += loss.item()
                     n_val += bs
             val_loss_avg = val_loss_sum / max(1, n_val)
+            validate_neural_regression_checkpoint(self.vae, train_loss_avg, val_loss_avg,
+                                                  context=f"VAE regression reconstruction epoch {epoch + 1}")
             self.vae_scheduler.step(val_loss_avg)
             stop = es_vae(val_loss_avg, epoch + 1, checkpoint_modules=(self.vae,))
             self.training_history_.append({
@@ -288,6 +300,9 @@ class VAE_MLP(BaseEstimator, RegressorMixin):
                 "LearningRate": self.vae_optimizer.param_groups[0]["lr"],
                 "EarlyStoppingTriggered": stop,
                 "BestEpoch": es_vae.best_epoch,
+                "Phase": "VAE_Pretraining", "PhaseEpoch": epoch + 1,
+                "Objective": "Reconstruction plus beta-weighted KL", "KLBeta": beta_eff,
+                "MonitoringMetric": "ValidationLoss", "PhaseBestEpoch": es_vae.best_epoch,
             })
             self.vae.train()
             if stop:
@@ -298,7 +313,10 @@ class VAE_MLP(BaseEstimator, RegressorMixin):
         # Build reconstructed features for whole X
         self.vae.eval()
         with torch.no_grad():
-            X_tensor_full = torch.from_numpy(X).float().to(self.device)
+            array = np.asarray(X)
+            if not array.flags.writeable:
+                array = array.copy()
+            X_tensor_full = torch.from_numpy(array).float().to(self.device)
             ds_full = torch.utils.data.TensorDataset(X_tensor_full)
             loader_full = torch.utils.data.DataLoader(ds_full, batch_size=self.batch_size,
                                                       shuffle=False, drop_last=False)
@@ -311,17 +329,15 @@ class VAE_MLP(BaseEstimator, RegressorMixin):
 
         # MLP: train/val on reconstructed features
         self._create_mlp()
-        X_train_mlp, X_val_mlp, y_train_mlp, y_val_mlp = train_test_split(
-            X_encoded, y, test_size=0.2, random_state=DEFAULT_RANDOM_STATE)
+        X_train_mlp, X_val_mlp = X_encoded[train], X_encoded[valid]
+        y_train_mlp, y_val_mlp = np.asarray(y)[train], np.asarray(y)[valid]
         X_train_mlp_tensor = torch.from_numpy(X_train_mlp).float().to(self.device)
         y_train_mlp_tensor = torch.from_numpy(y_train_mlp).float().to(self.device)
         X_val_mlp_tensor = torch.from_numpy(X_val_mlp).float().to(self.device)
         y_val_mlp_tensor = torch.from_numpy(y_val_mlp).float().to(self.device)
         train_ds_mlp = torch.utils.data.TensorDataset(X_train_mlp_tensor, y_train_mlp_tensor)
         val_ds_mlp = torch.utils.data.TensorDataset(X_val_mlp_tensor, y_val_mlp_tensor)
-        mlp_train_batch_size = min(self.batch_size, max(1, len(X_train_mlp)))
-        train_loader_mlp = torch.utils.data.DataLoader(train_ds_mlp, batch_size=mlp_train_batch_size,
-                                                       shuffle=True, drop_last=True)
+        train_loader_mlp = torch.utils.data.DataLoader(train_ds_mlp, **training_loader_options(len(X_train_mlp), self.batch_size, self.mlp_model))
         val_loader_mlp = torch.utils.data.DataLoader(val_ds_mlp, batch_size=self.batch_size,
                                                      shuffle=False, drop_last=False)
 
@@ -336,10 +352,9 @@ class VAE_MLP(BaseEstimator, RegressorMixin):
             for xb, yb in train_loader_mlp:
                 self.mlp_optimizer.zero_grad()
                 preds = self.mlp_model(xb).squeeze(-1)
-                loss = criterion(preds, yb)
-                loss.backward()
-                self.mlp_optimizer.step()
-                train_loss_sum += loss.item()
+                loss, value = neural_regression_mse(criterion, preds, yb)
+                neural_regression_optimizer_step(self.mlp_optimizer, loss, value, context="VAE regression predictor")
+                train_loss_sum += value
                 n_train += xb.size(0)
             train_loss_avg = train_loss_sum / max(1, n_train)
             self.mlp_model.eval()
@@ -348,11 +363,13 @@ class VAE_MLP(BaseEstimator, RegressorMixin):
             with torch.no_grad():
                 for xb, yb in val_loader_mlp:
                     preds = self.mlp_model(xb).squeeze(-1)
-                    loss = criterion(preds, yb)
+                    _, value = neural_regression_mse(criterion, preds, yb)
                     bs = xb.size(0)
-                    val_loss_sum += loss.item()
+                    val_loss_sum += value
                     n_val += bs
             val_loss_avg = val_loss_sum / max(1, n_val)
+            validate_neural_regression_checkpoint(self.mlp_model, train_loss_avg, val_loss_avg,
+                                                  context=f"VAE regression predictor epoch {epoch + 1}")
             self.mlp_scheduler.step(val_loss_avg)
             stop = es_mlp(val_loss_avg, epoch + 1, checkpoint_modules=(self.mlp_model,))
             self.training_history_.append({
@@ -362,6 +379,9 @@ class VAE_MLP(BaseEstimator, RegressorMixin):
                 "LearningRate": self.mlp_optimizer.param_groups[0]["lr"],
                 "EarlyStoppingTriggered": stop,
                 "BestEpoch": offset + es_mlp.best_epoch,
+                "Phase": "Supervised_Regressor", "PhaseEpoch": epoch + 1,
+                "Objective": "Mean squared error", "MonitoringMetric": "ValidationLoss",
+                "PhaseBestEpoch": es_mlp.best_epoch,
             })
             self.mlp_model.train()
             if stop:
@@ -371,7 +391,10 @@ class VAE_MLP(BaseEstimator, RegressorMixin):
 
     def predict(self, X, inference_batch_size: int | None = None):
         batch_size = int(inference_batch_size or self.batch_size)
-        X_tensor = torch.as_tensor(np.asarray(X), dtype=torch.float32, device=self.device)
+        array = np.asarray(X)
+        if not array.flags.writeable:
+            array = array.copy()
+        X_tensor = torch.as_tensor(array, dtype=torch.float32, device=self.device)
         predictions = []
         # Preserve the two base-seed draws made by the legacy inference DataLoaders.
         torch.empty((), dtype=torch.int64).random_()
@@ -384,33 +407,51 @@ class VAE_MLP(BaseEstimator, RegressorMixin):
         torch.empty((), dtype=torch.int64).random_()
         if not predictions:
             return np.array([])
-        return torch.cat(predictions, dim=0).numpy()
+        result = torch.cat(predictions, dim=0).numpy()
+        if not np.isfinite(result).all():
+            raise RegressionLossOutOfRange("VAE regression produced non-finite predictions.")
+        return result
 
 def vae(inp, prefix, imputation="median", covariates=None, categorical_covariates=None):
-    data = pd.read_csv(inp)
+    from core.data_contracts import model_sample_ids, read_identity_csv
+
+    data = read_identity_csv(inp, ("SampleID",))
     roles = resolve_feature_roles(data, target="Label", identifier="SampleID", covariates=covariates, categorical_covariates=categorical_covariates)
-    sample_ids = data['SampleID'] if 'SampleID' in data.columns else pd.Series([f"Sample_{i+1}" for i in range(len(data))])
+    sample_ids = model_sample_ids(data)
     X_raw = modeling_frame(data, roles)
-    y = pd.to_numeric(data['Label'], errors='raise').to_numpy(dtype=np.float32)
+    observed_targets = pd.to_numeric(data['Label'], errors='raise').to_numpy(dtype=float)
+    try:
+        y = neural_regression_targets(observed_targets)
+    except RegressionLossOutOfRange:
+        y = observed_targets
     feature_names = list(roles.biomarkers)
 
     def make_preprocessor():
         return RoleAwarePreprocessor(roles.biomarkers, roles.numeric_covariates, roles.categorical_covariates, imputation=imputation)
 
     # Stratify bins
-    y_binned, _ = pd.qcut(y, q=5, labels=False, retbins=True, duplicates='drop')
-    outer_cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=DEFAULT_RANDOM_STATE)
+    plan_reason = ""
+    try:
+        y_binned = pd.qcut(y, q=5, labels=False, duplicates='drop') if len(y) >= 2 and y.dtype == np.float32 else None
+        outer_cv, outer_strata = regression_cv(len(y), stratify=y_binned, random_state=DEFAULT_RANDOM_STATE)
+        outer_splits = list(outer_cv.split(X_raw, outer_strata))
+    except StructuralInfeasibility as exc:
+        outer_splits, plan_reason = [], str(exc)
 
     mses, rmses, maes, r2s, fold_numbers = [], [], [], [], []
     y_tests, y_preds, y_test_indices, y_test_folds = [], [], [], []
     missingness_folds = []
     tuning_reports = []
 
-    for fold_number, (train_idx, test_idx) in enumerate(outer_cv.split(X_raw, y_binned), 1):
+    fold_coverage = []
+    for fold_number, (train_idx, test_idx) in enumerate(outer_splits, 1):
         print(f"Processing fold {fold_number}")
+        coverage = {"fold": fold_number, "test_sample_ids": [str(value) for value in sample_ids[test_idx]],
+                    "train_sample_ids": [str(value) for value in sample_ids[train_idx]],
+                    "status": "available", "reason": ""}
+        fold_coverage.append(coverage)
         X_train_outer_raw, X_test_outer_raw = X_raw.iloc[train_idx], X_raw.iloc[test_idx]
-        y_train_outer, y_test_outer = y[train_idx], y[test_idx]
-        y_train_binned_outer = y_binned[train_idx]
+        y_train_outer, y_test_outer = y[train_idx], observed_targets[test_idx]
 
         def objective(trial):
             # Hyperparameters
@@ -418,7 +459,7 @@ def vae(inp, prefix, imputation="median", covariates=None, categorical_covariate
             vae_dropout_enc = trial.suggest_float('vae_dropout_enc', 0.0, 0.5, step=0.1)
             vae_dropout_dec = trial.suggest_float('vae_dropout_dec', 0.0, 0.5, step=0.1)
             mlp_dropout = trial.suggest_float('mlp_dropout', 0.0, 0.5, step=0.1)
-            use_batchnorm = trial.suggest_categorical('use_batchnorm', [True, False])
+            use_batchnorm = trial.suggest_categorical('use_batchnorm', outer_batchnorm_options)
 
             vae_patience = trial.suggest_int('vae_patience', 5, 30)
             vae_min_delta = trial.suggest_float('vae_min_delta', 1e-6, 1e-3, log=True)
@@ -445,16 +486,16 @@ def vae(inp, prefix, imputation="median", covariates=None, categorical_covariate
             beta = trial.suggest_float('beta', 0.1, 1.0)
             kl_anneal_epochs = trial.suggest_int('kl_anneal_epochs', 0, epochs)
 
-            inner_cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=DEFAULT_RANDOM_STATE)
             mses_inner = []
 
-            for inner_train_idx, inner_val_idx in inner_cv.split(X_train_outer_raw, y_train_binned_outer):
+            for inner_train_idx, inner_val_idx in inner_splits:
                 X_inner_train_raw = X_train_outer_raw.iloc[inner_train_idx]
                 X_inner_val_raw = X_train_outer_raw.iloc[inner_val_idx]
                 y_inner_train = y_train_outer[inner_train_idx]
                 y_inner_val = y_train_outer[inner_val_idx]
                 inner_preprocessor = make_preprocessor()
-                X_inner_train = inner_preprocessor.fit_transform(X_inner_train_raw, y_inner_train)
+                X_inner_train = fit_neural_preprocessor(inner_preprocessor, X_inner_train_raw, y_inner_train,
+                                                        task="regression", random_state=DEFAULT_RANDOM_STATE)
                 X_inner_val = inner_preprocessor.transform(X_inner_val_raw)
 
                 model = VAE_MLP(
@@ -481,124 +522,132 @@ def vae(inp, prefix, imputation="median", covariates=None, categorical_covariate
                     kl_anneal_epochs=kl_anneal_epochs
                 )
 
-                model.fit(np.asarray(X_inner_train), y_inner_train)
+                model.fit(np.asarray(X_inner_train), y_inner_train, validation_plan=inner_preprocessor.neural_validation_plan_)
                 y_pred_inner = model.predict(np.asarray(X_inner_val))
-                mses_inner.append(mean_squared_error(y_inner_val, y_pred_inner))
+                mses_inner.append(regression_validation_loss(y_inner_val, y_pred_inner, root=False))
 
-            return float(np.mean(mses_inner))
+            return summarize_fold_metric(mses_inner)[0]
 
-        study = optuna.create_study(direction='minimize',
-                                    sampler=optuna.samplers.TPESampler(seed=DEFAULT_RANDOM_STATE))
-        with SuppressOutput():
-            tuning_reports.append(
-                run_adaptive_study(
-                    study,
-                    objective,
-                    task="regression",
-                    model="VAE_reg",
-                    study_scope="outer_fold",
-                    objective_name="vae_regression_mse",
-                    direction="minimize",
-                    tolerance=tolerance_for_objective(
-                        "vae_regression_mse",
-                        scale_floor=max(float(np.nanvar(y_train_outer)), np.finfo(float).eps),
-                    ),
-                    seed=DEFAULT_RANDOM_STATE,
-                    study_id=f"regression-vae-outer-fold-{fold_number}",
-                    outer_fold=fold_number,
-                    provenance_path=f"{prefix}_vae_reg_fold{fold_number}_optuna_study.json",
+        try:
+            y_train_outer = neural_regression_targets(y_train_outer)
+            y_train_binned_outer = pd.qcut(y_train_outer, q=5, labels=False, duplicates='drop')
+            inner_cv, inner_strata = regression_cv(len(y_train_outer), stratify=y_train_binned_outer, random_state=DEFAULT_RANDOM_STATE)
+            inner_splits, outer_batchnorm_options = neural_regression_tuning_splits(
+                feasible_neural_preprocessing_splits(
+                    X_train_outer_raw, y_train_outer, roles, inner_cv.split(X_train_outer_raw, inner_strata),
+                    task="regression", random_state=DEFAULT_RANDOM_STATE))
+            study = optuna.create_study(direction='minimize',
+                                        sampler=optuna.samplers.TPESampler(seed=DEFAULT_RANDOM_STATE))
+            with SuppressOutput():
+                tuning_reports.append(
+                    run_adaptive_study(
+                        study,
+                        objective,
+                        task="regression",
+                        model="VAE_reg",
+                        study_scope="outer_fold",
+                        objective_name="vae_regression_mse",
+                        direction="minimize",
+                        tolerance=tolerance_for_objective(
+                            "vae_regression_mse",
+                            scale_floor=max(regression_target_dispersion(y_train_outer, root=False), np.finfo(float).eps),
+                        ),
+                        seed=DEFAULT_RANDOM_STATE,
+                        study_id=f"regression-vae-outer-fold-{fold_number}",
+                        outer_fold=fold_number,
+                        provenance_path=f"{prefix}_vae_reg_fold{fold_number}_optuna_study.json",
+                    )
                 )
+
+            best = study.best_params
+            outer_preprocessor = make_preprocessor()
+            X_train_outer_scaled = fit_neural_preprocessor(outer_preprocessor, X_train_outer_raw, y_train_outer,
+                                                           task="regression", random_state=DEFAULT_RANDOM_STATE)
+            X_test_outer_scaled = outer_preprocessor.transform(X_test_outer_raw)
+            # Train fold-final model on outer-train, evaluate only on untouched outer-test.
+            final_model = VAE_MLP(
+                input_dim=X_train_outer_scaled.shape[1],
+                output_dim=1,
+                latent_dim=best['latent_dim'],
+                encoder_layers=[best[f'encoder_units_l{i}'] for i in range(best['num_encoder_layers'])],
+                decoder_layers=[best[f'decoder_units_l{i}'] for i in range(best['num_decoder_layers'])],
+                mlp_layers=[best[f'mlp_units_l{i}'] for i in range(best['num_mlp_layers'])],
+                vae_dropout_enc=best['vae_dropout_enc'],
+                vae_dropout_dec=best['vae_dropout_dec'],
+                mlp_dropout=best['mlp_dropout'],
+                use_batchnorm=best['use_batchnorm'],
+                vae_patience=best['vae_patience'],
+                vae_min_delta=best['vae_min_delta'],
+                mlp_patience=best['mlp_patience'],
+                mlp_min_delta=best['mlp_min_delta'],
+                vae_learning_rate=best['vae_learning_rate'],
+                mlp_learning_rate=best['mlp_learning_rate'],
+                mlp_weight_decay=best['mlp_weight_decay'],
+                epochs=best['epochs'],
+                batch_size=best['batch_size'],
+                beta=best['beta'],
+                kl_anneal_epochs=best['kl_anneal_epochs']
             )
-
-        best = study.best_params
-        outer_preprocessor = make_preprocessor()
-        X_train_outer_scaled = outer_preprocessor.fit_transform(X_train_outer_raw, y_train_outer)
-        X_test_outer_scaled = outer_preprocessor.transform(X_test_outer_raw)
+            final_model.fit(np.asarray(X_train_outer_scaled), y_train_outer, validation_plan=outer_preprocessor.neural_validation_plan_)
+            y_pred_outer = final_model.predict(np.asarray(X_test_outer_scaled))
+            scores = regression_oof_scores(y_test_outer, y_pred_outer, include_mse=True)
+        except (StructuralInfeasibility, RegressionLossOutOfRange) as exc:
+            coverage.update(status=fit_unavailability(exc), reason=str(exc))
+            continue
         missingness_folds.append(outer_preprocessor.biomarker_diagnostics(fold_number))
-        # Train fold-final model on outer-train, evaluate only on untouched outer-test.
-        final_model = VAE_MLP(
-            input_dim=X_train_outer_scaled.shape[1],
-            output_dim=1,
-            latent_dim=best['latent_dim'],
-            encoder_layers=[best[f'encoder_units_l{i}'] for i in range(best['num_encoder_layers'])],
-            decoder_layers=[best[f'decoder_units_l{i}'] for i in range(best['num_decoder_layers'])],
-            mlp_layers=[best[f'mlp_units_l{i}'] for i in range(best['num_mlp_layers'])],
-            vae_dropout_enc=best['vae_dropout_enc'],
-            vae_dropout_dec=best['vae_dropout_dec'],
-            mlp_dropout=best['mlp_dropout'],
-            use_batchnorm=best['use_batchnorm'],
-            vae_patience=best['vae_patience'],
-            vae_min_delta=best['vae_min_delta'],
-            mlp_patience=best['mlp_patience'],
-            mlp_min_delta=best['mlp_min_delta'],
-            vae_learning_rate=best['vae_learning_rate'],
-            mlp_learning_rate=best['mlp_learning_rate'],
-            mlp_weight_decay=best['mlp_weight_decay'],
-            epochs=best['epochs'],
-            batch_size=best['batch_size'],
-            beta=best['beta'],
-            kl_anneal_epochs=best['kl_anneal_epochs']
-        )
-        final_model.fit(np.asarray(X_train_outer_scaled), y_train_outer)
-        fold_importance, fold_importance_type = estimator_importance_with_source(final_model, X_train_outer_scaled.shape[1])
-        fold_biomarkers = outer_preprocessor.selected_biomarker_names_
-        export_outer_fold_biomarkers(prefix, "VAE_MLP_reg", fold_number, None, fold_biomarkers, selection_method="None", importance_values=np.asarray(fold_importance)[:len(fold_biomarkers)], importance_type=fold_importance_type)
-        y_pred_outer = final_model.predict(np.asarray(X_test_outer_scaled))
-
-        mse = mean_squared_error(y_test_outer, y_pred_outer)
-        rmse = np.sqrt(mse)
-        mae = mean_absolute_error(y_test_outer, y_pred_outer)
-        r2 = r2_score(y_test_outer, y_pred_outer)
-
-        mses.append(mse); rmses.append(rmse); maes.append(mae); r2s.append(r2); fold_numbers.append(fold_number)
+        with optional_fold_biomarkers(coverage):
+            fold_importance, fold_importance_type = estimator_importance_with_source(final_model, X_train_outer_scaled.shape[1])
+            fold_biomarkers = outer_preprocessor.selected_biomarker_names_
+            export_outer_fold_biomarkers(prefix, "VAE_MLP_reg", fold_number, None, fold_biomarkers, selection_method="None", importance_values=np.asarray(fold_importance)[:len(fold_biomarkers)], importance_type=fold_importance_type)
+        mses.append(scores["MSE"])
+        rmses.append(scores["RMSE"])
+        maes.append(scores["MAE"])
+        r2s.append(scores["R2"])
+        fold_numbers.append(fold_number)
         y_tests.extend(y_test_outer)
         y_preds.extend(y_pred_outer)
         y_test_indices.extend(test_idx)
         y_test_folds.extend([fold_number] * len(test_idx))
 
-    metrics_df = pd.DataFrame({'Fold': fold_numbers, 'MSE': mses, 'RMSE': rmses, 'MAE': maes, 'R2': r2s})
-    metrics_df.to_csv(f"{prefix}_vae_reg_metrics_over_folds.csv", index=False)
-    metrics_df.assign(Model="VAE_MLP_reg").to_csv(f"{prefix}_VAE_MLP_reg_outer_fold_metrics.csv", index=False)
-    print(metrics_df)
+    if fold_numbers:
+        metrics_df = pd.DataFrame({'Fold': fold_numbers, 'MSE': mses, 'RMSE': rmses, 'MAE': maes, 'R2': r2s})
+        metrics_df.to_csv(f"{prefix}_vae_reg_metrics_over_folds.csv", index=False)
+        metrics_df.assign(Model="VAE_MLP_reg").to_csv(f"{prefix}_VAE_MLP_reg_outer_fold_metrics.csv", index=False)
+        print(metrics_df)
 
-    order = np.argsort(np.asarray(y_test_indices))
-    y_oof = np.asarray(y_tests, dtype=float)[order]
-    y_pred_oof = np.asarray(y_preds, dtype=float)[order]
-    folds_oof = np.asarray(y_test_folds, dtype=int)[order]
-    oof_mse = mean_squared_error(y_oof, y_pred_oof)
-    oof_rmse = np.sqrt(oof_mse)
-    oof_mae = mean_absolute_error(y_oof, y_pred_oof)
-    oof_r2 = r2_score(y_oof, y_pred_oof)
-    pd.DataFrame(
-        [{"Model": "VAE_reg", "MSE": oof_mse, "RMSE": oof_rmse, "MAE": oof_mae, "R2": oof_r2, "MetricScope": "Pooled outer-fold out-of-fold predictions"}]
-    ).to_csv(f"{prefix}_vae_reg_final_validation_metrics.csv", index=False)
-    pd.DataFrame(
-        {
-            "SampleID": sample_ids,
-            "Original Label": y_oof,
-            "Predicted Label": y_pred_oof,
-            "Fold": folds_oof,
-        }
-    ).to_csv(f"{prefix}_vae_reg_predictions.csv", index=False)
+        order = np.argsort(np.asarray(y_test_indices))
+        y_oof = np.asarray(y_tests, dtype=float)[order]
+        y_pred_oof = np.asarray(y_preds, dtype=float)[order]
+        folds_oof = np.asarray(y_test_folds, dtype=int)[order]
+        write_regression_evaluation(f"{prefix}_vae_reg", {
+            "Model": "VAE_reg", **regression_oof_scores(y_oof, y_pred_oof, include_mse=True),
+        }, metrics_df)
+        results_df = pd.DataFrame(
+            {
+                "SampleID": sample_ids[np.asarray(y_test_indices)[order]],
+                "Original Label": y_oof,
+                "Predicted Label": y_pred_oof,
+                "Fold": folds_oof,
+            }
+        )
+        results_df.to_csv(f"{prefix}_vae_reg_predictions.csv", index=False)
+        write_fold_prediction_evidence(results_df, fold_coverage, prefix, "vae_reg", "VAE_MLP_reg")
 
-    plot_regression_nested_cv(metrics_df, "VAE Regression Nested CV", f"{prefix}_vae_reg_metrics_over_folds.png")
+        plot_regression_nested_cv(metrics_df, "VAE Regression Nested CV", f"{prefix}_vae_reg_metrics_over_folds.png")
 
-    # Average metrics bar chart
-    mean_mse, mean_rmse, mean_mae, mean_r2 = np.mean(mses), np.mean(rmses), np.mean(maes), np.mean(r2s)
-    plot_metric_bars(["RMSE", "MAE", "R2"], [mean_rmse, mean_mae, mean_r2], "VAE Regression Evaluation Metrics", f"{prefix}_vae_reg_average_metrics.png")
 
-    # Actual vs Predicted (outer test predictions)
-    plot_observed_predicted(y_oof, y_pred_oof, "VAE Regression: Observed vs Predicted", f"{prefix}_vae_reg_predictions.png")
+        # Actual vs Predicted (outer test predictions)
+        plot_observed_predicted(y_oof, y_pred_oof, "VAE Regression: Observed vs Predicted", f"{prefix}_vae_reg_predictions.png")
 
-    # Residuals
-    plot_residuals(y_oof, y_pred_oof, "VAE Regression: Residuals", f"{prefix}_vae_reg_residuals.png")
+        # Residuals
+        plot_residuals(y_oof, y_pred_oof, "VAE Regression: Residuals", f"{prefix}_vae_reg_residuals.png")
 
     def full_objective(trial):
         latent_dim = trial.suggest_int('latent_dim', 2, 256, log=True)
         vae_dropout_enc = trial.suggest_float('vae_dropout_enc', 0.0, 0.5, step=0.1)
         vae_dropout_dec = trial.suggest_float('vae_dropout_dec', 0.0, 0.5, step=0.1)
         mlp_dropout = trial.suggest_float('mlp_dropout', 0.0, 0.5, step=0.1)
-        use_batchnorm = trial.suggest_categorical('use_batchnorm', [True, False])
+        use_batchnorm = trial.suggest_categorical('use_batchnorm', final_batchnorm_options)
 
         vae_patience = trial.suggest_int('vae_patience', 5, 30)
         vae_min_delta = trial.suggest_float('vae_min_delta', 1e-6, 1e-3, log=True)
@@ -626,13 +675,13 @@ def vae(inp, prefix, imputation="median", covariates=None, categorical_covariate
         kl_anneal_epochs = trial.suggest_int('kl_anneal_epochs', 0, epochs)
 
         # 5-fold CV on full data with per-fold scaler
-        inner_cv = KFold(n_splits=5, shuffle=True, random_state=DEFAULT_RANDOM_STATE)
         mses_cv = []
-        for tr_idx, va_idx in inner_cv.split(X_raw):
+        for tr_idx, va_idx in final_splits:
             X_tr_raw, X_va_raw = X_raw.iloc[tr_idx], X_raw.iloc[va_idx]
             y_tr, y_va = y[tr_idx], y[va_idx]
             inner_preprocessor = make_preprocessor()
-            X_tr = inner_preprocessor.fit_transform(X_tr_raw, y_tr)
+            X_tr = fit_neural_preprocessor(inner_preprocessor, X_tr_raw, y_tr,
+                                            task="regression", random_state=DEFAULT_RANDOM_STATE)
             X_va = inner_preprocessor.transform(X_va_raw)
 
             model = VAE_MLP(
@@ -658,82 +707,103 @@ def vae(inp, prefix, imputation="median", covariates=None, categorical_covariate
                 beta=beta,
                 kl_anneal_epochs=kl_anneal_epochs
             )
-            model.fit(np.asarray(X_tr), y_tr)
+            model.fit(np.asarray(X_tr), y_tr, validation_plan=inner_preprocessor.neural_validation_plan_)
             preds = model.predict(np.asarray(X_va))
-            mses_cv.append(mean_squared_error(y_va, preds))
-        return float(np.mean(mses_cv))
+            mses_cv.append(regression_validation_loss(y_va, preds, root=False))
+        return summarize_fold_metric(mses_cv)[0]
 
-    study_full = optuna.create_study(direction='minimize',
-                                     sampler=optuna.samplers.TPESampler(seed=DEFAULT_RANDOM_STATE))
-    with SuppressOutput():
-        tuning_reports.append(
-            run_adaptive_study(
-                study_full,
-                full_objective,
-                task="regression",
-                model="VAE_reg",
-                study_scope="final_full_development",
-                objective_name="vae_regression_mse",
-                direction="minimize",
-                tolerance=tolerance_for_objective(
-                    "vae_regression_mse",
-                    scale_floor=max(float(np.nanvar(y)), np.finfo(float).eps),
-                ),
-                seed=DEFAULT_RANDOM_STATE,
-                study_id="regression-vae-final",
-                provenance_path=f"{prefix}_vae_reg_final_optuna_study.json",
-            )
-        )
-
-    best_full = study_full.best_params
-    final_preprocessor = make_preprocessor()
-    X_scaled_final = final_preprocessor.fit_transform(X_raw, y)
     write_missingness_qc(prefix + "_vae_reg", X_raw, roles, missingness_folds)
+    final_fit = {"status": "available", "reason": ""}
+    try:
+        y = neural_regression_targets(y)
+        inner_cv, _ = regression_cv(len(y), random_state=DEFAULT_RANDOM_STATE)
+        final_splits, final_batchnorm_options = neural_regression_tuning_splits(
+            feasible_neural_preprocessing_splits(X_raw, y, roles, inner_cv.split(X_raw),
+                                                 task="regression", random_state=DEFAULT_RANDOM_STATE))
+        study_full = optuna.create_study(direction='minimize',
+                                         sampler=optuna.samplers.TPESampler(seed=DEFAULT_RANDOM_STATE))
+        with SuppressOutput():
+            tuning_reports.append(
+                run_adaptive_study(
+                    study_full,
+                    full_objective,
+                    task="regression",
+                    model="VAE_reg",
+                    study_scope="final_full_development",
+                    objective_name="vae_regression_mse",
+                    direction="minimize",
+                    tolerance=tolerance_for_objective(
+                        "vae_regression_mse",
+                        scale_floor=max(regression_target_dispersion(y, root=False), np.finfo(float).eps),
+                    ),
+                    seed=DEFAULT_RANDOM_STATE,
+                    study_id="regression-vae-final",
+                    provenance_path=f"{prefix}_vae_reg_final_optuna_study.json",
+                )
+            )
 
-    def make_final_model():
-        set_seed(DEFAULT_RANDOM_STATE)
-        return VAE_MLP(
-            input_dim=X_scaled_final.shape[1],
-            output_dim=1,
-            latent_dim=best_full['latent_dim'],
-            encoder_layers=[best_full[f'encoder_units_l{i}'] for i in range(best_full['num_encoder_layers'])],
-            decoder_layers=[best_full[f'decoder_units_l{i}'] for i in range(best_full['num_decoder_layers'])],
-            mlp_layers=[best_full[f'mlp_units_l{i}'] for i in range(best_full['num_mlp_layers'])],
-            vae_dropout_enc=best_full['vae_dropout_enc'],
-            vae_dropout_dec=best_full['vae_dropout_dec'],
-            mlp_dropout=best_full['mlp_dropout'],
-            use_batchnorm=best_full['use_batchnorm'],
-            vae_patience=best_full['vae_patience'],
-            vae_min_delta=best_full['vae_min_delta'],
-            mlp_patience=best_full['mlp_patience'],
-            mlp_min_delta=best_full['mlp_min_delta'],
-            vae_learning_rate=best_full['vae_learning_rate'],
-            mlp_learning_rate=best_full['mlp_learning_rate'],
-            mlp_weight_decay=best_full['mlp_weight_decay'],
-            epochs=best_full['epochs'],
-            batch_size=best_full['batch_size'],
-            beta=best_full['beta'],
-            kl_anneal_epochs=best_full['kl_anneal_epochs']
-        )
+        best_full = study_full.best_params
+        final_preprocessor = make_preprocessor()
+        X_scaled_final = fit_neural_preprocessor(final_preprocessor, X_raw, y,
+                                                 task="regression", random_state=DEFAULT_RANDOM_STATE)
 
-    final_model = make_final_model()
-    final_model.fit(np.asarray(X_scaled_final), y)
-    write_training_history(getattr(final_model, "training_history_", []), prefix, "vae_reg")
-    generate_training_size_curve(np.asarray(X_scaled_final), y, make_final_model, prefix, "vae_reg", task="regression")
-    y_pred_final = final_model.predict(np.asarray(X_scaled_final))
+        def make_final_model():
+            set_seed(DEFAULT_RANDOM_STATE)
+            return VAE_MLP(
+                input_dim=X_scaled_final.shape[1],
+                output_dim=1,
+                latent_dim=best_full['latent_dim'],
+                encoder_layers=[best_full[f'encoder_units_l{i}'] for i in range(best_full['num_encoder_layers'])],
+                decoder_layers=[best_full[f'decoder_units_l{i}'] for i in range(best_full['num_decoder_layers'])],
+                mlp_layers=[best_full[f'mlp_units_l{i}'] for i in range(best_full['num_mlp_layers'])],
+                vae_dropout_enc=best_full['vae_dropout_enc'],
+                vae_dropout_dec=best_full['vae_dropout_dec'],
+                mlp_dropout=best_full['mlp_dropout'],
+                use_batchnorm=best_full['use_batchnorm'],
+                vae_patience=best_full['vae_patience'],
+                vae_min_delta=best_full['vae_min_delta'],
+                mlp_patience=best_full['mlp_patience'],
+                mlp_min_delta=best_full['mlp_min_delta'],
+                vae_learning_rate=best_full['vae_learning_rate'],
+                mlp_learning_rate=best_full['mlp_learning_rate'],
+                mlp_weight_decay=best_full['mlp_weight_decay'],
+                epochs=best_full['epochs'],
+                batch_size=best_full['batch_size'],
+                beta=best_full['beta'],
+                kl_anneal_epochs=best_full['kl_anneal_epochs']
+            )
 
-    results_df = pd.DataFrame({'SampleID': sample_ids, 'Actual Value': y, 'Predicted Value': y_pred_final})
-    results_df.to_csv(f"{prefix}_vae_reg_full_data_predictions.csv", index=False)
+        final_model = make_final_model()
+        from core.preprocessing_cache import measured_final_fit
 
-    joblib.dump(final_model, f"{prefix}_vae_reg_model.pkl")
-    joblib.dump(final_preprocessor, f"{prefix}_vae_reg_scaler.pkl")
-    joblib.dump({"model": final_model, "preprocessor": final_preprocessor, "feature_roles": roles, "final_hyperparameters": best_full, "model_feature_order": list(final_preprocessor.get_feature_names_out()), "scope": "final_full_development_model"}, f"{prefix}_VAE_MLP_reg_final_artifact.pkl")
-    joblib.dump((X_raw, y, list(final_preprocessor.get_feature_names_out())), f"{prefix}_vae_reg_data.pkl")
-    write_reproducibility_manifest(f"{prefix}_vae_reg_manifest.json", input_path=inp, task="regression", model="VAE_MLP_reg", seed=DEFAULT_RANDOM_STATE, roles=roles, imputation=imputation, final_hyperparameters=best_full, artifacts=[f"{prefix}_vae_reg_predictions.csv", f"{prefix}_vae_reg_model.pkl"], imputation_fallbacks=imputation_fallback_reasons(missingness_folds), tuning_studies=tuning_reports)
+        with measured_final_fit("VAE_reg"):
+            final_model.fit(np.asarray(X_scaled_final), y, validation_plan=final_preprocessor.neural_validation_plan_)
+        write_training_history(getattr(final_model, "training_history_", []), prefix, "vae_reg")
+        generate_training_size_curve(np.asarray(X_scaled_final), y, make_final_model, prefix, "vae_reg", task="regression")
+        y_pred_final = final_model.predict(np.asarray(X_scaled_final))
+    except (StructuralInfeasibility, RegressionLossOutOfRange) as exc:
+        best_full = None
+        final_fit = {"status": fit_unavailability(exc), "reason": str(exc)}
+    else:
+        results_df = pd.DataFrame({'SampleID': sample_ids, 'Actual Value': observed_targets, 'Predicted Value': y_pred_final})
+        results_df.to_csv(f"{prefix}_vae_reg_full_data_predictions.csv", index=False)
+
+        portable_neural_inference(final_model, "vae", "mlp_model")
+        joblib.dump(final_model, f"{prefix}_vae_reg_model.pkl")
+        joblib.dump(final_preprocessor, f"{prefix}_vae_reg_scaler.pkl")
+        joblib.dump({"model": final_model, "preprocessor": final_preprocessor, "feature_roles": roles, "final_hyperparameters": best_full, "model_feature_order": list(final_preprocessor.get_feature_names_out()), "scope": "final_full_development_model"}, f"{prefix}_VAE_MLP_reg_final_artifact.pkl")
+        from core.data_contracts import fitted_sample_frame
+
+        fitted_raw = fitted_sample_frame(X_raw, sample_ids if roles.identifier else None, inp)
+        joblib.dump((fitted_raw, observed_targets, list(final_preprocessor.get_feature_names_out())), f"{prefix}_vae_reg_data.pkl")
+    write_reproducibility_manifest(f"{prefix}_vae_reg_manifest.json", input_path=inp, task="regression", model="VAE_MLP_reg", seed=DEFAULT_RANDOM_STATE, roles=roles, imputation=imputation, final_hyperparameters=best_full, artifacts=([f"{prefix}_vae_reg_predictions.csv"] if fold_numbers else []) + ([f"{prefix}_vae_reg_model.pkl", f"{prefix}_vae_reg_scaler.pkl", f"{prefix}_vae_reg_data.pkl", f"{prefix}_VAE_MLP_reg_final_artifact.pkl"] if best_full is not None else []), imputation_fallbacks=imputation_fallback_reasons(missingness_folds), tuning_studies=tuning_reports, evaluation_coverage=evaluation_coverage(fold_coverage, reason=plan_reason), final_fit=final_fit)
 
 if __name__ == "__main__":
+    # Pickles must refer to the package module, not to the launching __main__.
+    from engines.deep_learning.Step2_VAE_MLP_reg import vae as run_registered_model
+
     args = parse_arguments()
     set_seed(args.seed)
     prefix = build_output_prefix(args.csv, args.prefix)
     with task_run_context(args.outdir, "regression"):
-        vae(args.csv, prefix, args.imputation, args.covariates, args.categorical_covariates)
+        run_registered_model(args.csv, prefix, args.imputation, args.covariates, args.categorical_covariates)

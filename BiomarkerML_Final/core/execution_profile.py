@@ -84,10 +84,20 @@ class ExecutionSettings:
 
 
 @dataclass(frozen=True)
+class OriginalAnalysis:
+    samples: int | None = None
+    features: int | None = None
+    task: str = "unknown"
+    models: tuple[str, ...] = ()
+    covariates: int | None = None
+
+
+@dataclass(frozen=True)
 class ExecutionReport:
     system: SystemResources
     dataset: DatasetProfile
     settings: ExecutionSettings
+    original_analysis: OriginalAnalysis | None = None
 
 
 def prepare_execution_profile(
@@ -103,6 +113,7 @@ def prepare_execution_profile(
     shap_enabled: bool = False,
     ppi_enabled: bool = False,
     benchmark_enabled: bool = False,
+    original_analysis: OriginalAnalysis | None = None,
 ) -> ExecutionReport:
     selected = _normalize_profile(profile)
     base_outdir = Path(outdir or ".").resolve()
@@ -110,7 +121,7 @@ def prepare_execution_profile(
 
     system = detect_system_resources(base_outdir)
     dataset = analyze_dataset(
-        input_path=input_path,
+        input_path=input_path if original_analysis is None else None,
         models=tuple(models or ()),
         task_type=task_type or task_name,
         shap_enabled=shap_enabled,
@@ -129,7 +140,7 @@ def prepare_execution_profile(
     )
     apply_execution_settings(settings)
 
-    report = ExecutionReport(system=system, dataset=dataset, settings=settings)
+    report = ExecutionReport(system=system, dataset=dataset, settings=settings, original_analysis=original_analysis)
     print(format_resource_report(report))
     write_resource_report(report, Path(report_dir or base_outdir))
     return report
@@ -301,6 +312,14 @@ def _report_rows(report: ExecutionReport) -> list[tuple[str, str]]:
     system = report.system
     dataset = report.dataset
     settings = report.settings
+    original = report.original_analysis
+    model_scope = [("Models", ", ".join(dataset.models) if dataset.models else "Not specified")]
+    if original is not None:
+        model_scope = [
+            ("Original Analysis Task", original.task),
+            ("Original Analysis Models", ", ".join(original.models) if original.models else "Unknown"),
+            ("Original Model Count", str(len(original.models)) if original.models else "Unknown"),
+        ]
     return [
         ("Execution Profile", settings.profile),
         ("Recommended Profile", settings.recommended_profile),
@@ -317,10 +336,10 @@ def _report_rows(report: ExecutionReport) -> list[tuple[str, str]]:
         ("BLAS Backend", system.blas_backend),
         ("Disk Free Space", _format_gb(system.disk_free_gb)),
         ("Temporary Directory", settings.temp_dir),
-        ("Dataset Size", _format_count(dataset.samples, "samples")),
-        ("Number of Features", _format_count(dataset.features, "features")),
+        ("Dataset Size", _format_count(original.samples if original is not None else dataset.samples, "samples")),
+        ("Number of Features", _format_count(original.features if original is not None else dataset.features, "features")),
         ("Task", dataset.task),
-        ("Models", ", ".join(dataset.models) if dataset.models else "Not specified"),
+        *model_scope,
         ("Deep Learning Present", "yes" if dataset.deep_learning_present else "no"),
         ("SHAP Enabled", "yes" if dataset.shap_enabled else "no"),
         ("PPI Enabled", "yes" if dataset.ppi_enabled else "no"),

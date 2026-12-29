@@ -1,3 +1,3 @@
 """Authoritative BiomarkerML release identifier."""
 
-BIOMARKERML_VERSION = "V12"
+BIOMARKERML_VERSION = "V13"

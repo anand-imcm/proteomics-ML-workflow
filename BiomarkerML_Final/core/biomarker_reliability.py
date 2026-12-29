@@ -7,8 +7,9 @@ except ImportError:
 
 
 def main() -> None:
-    parser = common_parser("Run BiomarkerML biomarker reliability task.")
+    parser = common_parser("Run BiomarkerML biomarker reliability task.", input_help="Localized model-evidence directory for one prefix and task.")
     parser.add_argument("--task", choices=["classification", "regression"], default="classification")
+    parser.add_argument("--stage", choices=["all", "stability", "consensus", "recommended"], default="all", help="Execute one existing reliability stage or the full chain (default).")
     parser.add_argument("--dataset", default=None, help="Original input CSV used for publication summary metadata.")
     run_biomarker_reliability(parser.parse_args())
 

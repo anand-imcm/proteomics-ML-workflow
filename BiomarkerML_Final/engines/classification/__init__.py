@@ -5,6 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 
 from core.publication_utils import resolve_model_feature_selection
+from core.task_interfaces import resolve_models
 
 MODEL_MODULES = {
     "KNN": ("engines.classification.Step2_KNN", "knn_nested_cv", "knn"),
@@ -20,6 +21,7 @@ MODEL_MODULES = {
 
 
 def run_model(model: str, csv: str, prefix: str, feature_selection: str, imputation: str = "median", covariates=None, categorical_covariates=None) -> None:
+    model = resolve_models("classification", [model])[0]
     if model == "VAE":
         from engines.deep_learning.Step2_VAE_MLP import vae_script
 

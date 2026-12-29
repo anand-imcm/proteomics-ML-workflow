@@ -1,0 +1,327 @@
+================================================================
+BIOMARKERML - PRODUCTION ENGINEERING GUIDE
+================================================================
+
+Release: 20261228-052330
+Platform: Linux
+Environment: biomarkerml
+Entry point: biomarkerml.py
+
+================================================================
+1. ENVIRONMENT SETUP
+================================================================
+
+conda env create -f environment.yml
+conda activate biomarkerml
+python -m pip check
+
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONUNBUFFERED=1
+export MPLBACKEND=Agg
+
+================================================================
+2. BINARY CLASSIFICATION WITHOUT FEATURE SELECTION
+================================================================
+
+python biomarkerml.py run \
+    --input Binary_Classification_Dataset.csv \
+    --task classification \
+    --label Label \
+    --prefix Binary_NoFS \
+    --outdir results_binary_no_fs \
+    --feature_selection no \
+    --imputation median \
+    --visualization yes \
+    --run_shap yes \
+    --run_ppi yes \
+    --profile balanced \
+    --species 9606 \
+    --seed 42
+
+================================================================
+3. MULTICLASS CLASSIFICATION WITHOUT FEATURE SELECTION
+================================================================
+
+python biomarkerml.py run \
+    --input Multiclass_Classification_Dataset.csv \
+    --task classification \
+    --label Label \
+    --prefix Multiclass_NoFS \
+    --outdir results_multiclass_no_fs \
+    --feature_selection no \
+    --imputation median \
+    --visualization yes \
+    --run_shap yes \
+    --run_ppi yes \
+    --profile balanced \
+    --species 9606 \
+    --seed 42
+
+For classification with feature selection, change
+--feature_selection no to --feature_selection yes.
+Use a new prefix and output directory.
+
+Binary and multiclass classification share the same CLI.
+The target class structure is determined from the input data.
+
+================================================================
+4. REGRESSION
+================================================================
+
+python biomarkerml.py run \
+    --input regression.csv \
+    --task regression \
+    --label Label \
+    --prefix Regression_FS \
+    --outdir results_regression_fs \
+    --feature_selection yes \
+    --imputation median \
+    --visualization yes \
+    --run_shap yes \
+    --run_ppi yes \
+    --profile balanced \
+    --species 9606 \
+    --seed 42
+
+For regression without feature selection, use
+--feature_selection no and a new output directory.
+
+================================================================
+5. CLASSIFICATION WITH COVARIATE CONTROL
+================================================================
+
+python biomarkerml.py run \
+    --input Proteomics_Diagnosis.csv \
+    --task classification \
+    --label diagnosis \
+    --prefix Binary_FS_Covariates \
+    --outdir results_binary_fs_covariates \
+    --feature_selection yes \
+    --covariates age sex BMI sample_age \
+    --categorical-covariates sex \
+    --imputation median \
+    --visualization yes \
+    --run_shap yes \
+    --run_ppi yes \
+    --profile balanced \
+    --species 9606 \
+    --seed 42
+
+Covariates participate in prediction but are excluded from
+protein-specific rankings and biological network seed selection.
+
+================================================================
+6. SUPPORTED MODELS
+================================================================
+
+Classification (11 models):
+
+KNN, RF, NN, SVM, XGB, PLSDA, VAE, LGBM, LR, MLPVAE, GNB
+
+Regression (9 models):
+
+KNN_reg, RF_reg, NN_reg, SVM_reg, XGB_reg, PLS_reg,
+VAE_reg, LGBM_reg, MLPVAE_reg
+
+================================================================
+7. SCIENTIFIC WORKFLOW AND DEPENDENCY FLOWCHART
+================================================================
+
+                    +------------------------+
+                    | Input CSV              |
+                    | SampleID, target       |
+                    | Proteins, covariates   |
+                    +-----------+------------+
+                                |
+                                v
+                    +------------------------+
+                    | Input validation       |
+                    | Feature roles          |
+                    | Execution profile      |
+                    +-----------+------------+
+                                |
+                  +-------------+-------------+
+                  |                           |
+                  v                           v
+        +-------------------+      +-------------------------+
+        | Exploratory       |      | Predictive modeling     |
+        | analysis          |      |                         |
+        |                   |      | Nested CV               |
+        | Distribution      |      | Fold-local preprocessing|
+        | Missingness       |      | Feature selection       |
+        | PCA / KPCA        |      | Covariate control       |
+        | t-SNE / UMAP      |      | Optuna optimization     |
+        +-------------------+      | Final fitted models     |
+                                   +------------+------------+
+                                                |
+                                                v
+                                   +-------------------------+
+                                   | Prediction artifacts    |
+                                   | Fitted models           |
+                                   | OOF predictions         |
+                                   | Outer-fold evidence     |
+                                   | Performance metrics     |
+                                   | Scientific manifests    |
+                                   +------------+------------+
+                                                |
+                         +----------------------+---------+
+                         |                      |         |
+                         v                      v         v
+                  +-------------+        +----------+ +-----------+
+                  | Overall     |        | SHAP     | | Biomarker |
+                  | Benchmark   |        | Analysis | | Stability |
+                  +------+------+        +----+-----+ +-----+-----+
+                         |                    |             |
+                         +---------+----------+             |
+                                   |                        |
+                                   v                        |
+                         +-------------------+              |
+                         | Consensus         |              |
+                         | Model selection   |              |
+                         | Protein support   |              |
+                         +---------+---------+              |
+                                   |                        |
+                                   +-----------+------------+
+                                               |
+                                               v
+                                   +-------------------------+
+                                   | Recommended biomarkers  |
+                                   | Integrated importance   |
+                                   | Consensus and stability |
+                                   | Scientific eligibility  |
+                                   +------------+------------+
+                                                |
+                              +-----------------+--------------+
+                              |                                |
+                              v                                v
+                    +---------------------+        +---------------------+
+                    | Coexpression        |        | PPI analysis        |
+                    |                     |        |                     |
+                    | 50-seed contract    |        | Up to 100 seeds     |
+                    | Spearman correlation|        | STRING mapping      |
+                    | Strict |rho| > 0.8  |        | Standard network    |
+                    | Scientific matrix   |        | Expanded network    |
+                    | Heatmap             |        | Hub proteins        |
+                    +----------+----------+        +----------+----------+
+                               |                              |
+                               +---------------+--------------+
+                                               |
+                                               v
+                                   +-------------------------+
+                                   | Artifact collection     |
+                                   | All upstream evidence   |
+                                   | Scientific CSV and NPZ  |
+                                   | Figures and manifests   |
+                                   +------------+------------+
+                                                |
+                                                v
+                                   +-------------------------+
+                                   | Publication Report      |
+                                   | Publication_Report.pdf  |
+                                   +-------------------------+
+
+================================================================
+8. SCIENTIFIC CONTRACTS
+================================================================
+
+Predictive modeling:
+- Preserve nested cross-validation and fold-local preprocessing.
+- Preserve sample identities, feature roles and random seeds.
+- Preserve model-specific optimization budgets.
+
+Recommendation:
+- Preserve the existing integrated scoring formula:
+  0.40 * normalized importance
+  + 0.35 * Consensus
+  + 0.25 * stability.
+- Preserve true-SHAP eligibility and protein identities.
+- Exclude covariates from biological seed selection.
+
+Coexpression:
+- All-versus-all for up to 50 measured proteins.
+- Up to 50 selected seeds for larger datasets.
+- Expanded display of up to 30 external proteins by 50 seeds.
+- Strict absolute Spearman correlation greater than 0.8.
+- Preserve the complete scientific matrix.
+
+PPI:
+- Maximum of 100 eligible recommended seed proteins.
+- Preserve direct STRING interaction evidence.
+- Preserve expansion eligibility and hub degree calculations.
+- Do not introduce artificial connector proteins.
+- Distinguish mapping coverage from request completion.
+
+Publication:
+- Consume verified scientific artifacts.
+- Preserve independent PNG, PDF and TIFF figure delivery.
+- Do not retrain models during report generation.
+
+================================================================
+9. STANDALONE CLI AND WDL INTEGRATION
+================================================================
+
+Inspect available commands:
+
+python biomarkerml.py --help
+
+Inspect individual task interfaces:
+
+python biomarkerml.py <subcommand> --help
+
+Known downstream interfaces:
+
+shap-classification
+shap-regression
+reliability
+coexpression
+ppi
+report
+
+================================================================
+10. REPORT-ONLY EXECUTION
+================================================================
+
+python biomarkerml.py report \
+    --input results_binary_no_fs/Binary_NoFS \
+    --prefix Binary_NoFS \
+    --outdir results_binary_report_rebuild \
+    --offline
+
+Use a separate output directory.
+
+================================================================
+11. EXPECTED OUTPUT STRUCTURE
+================================================================
+
+<outdir>/<prefix>/
+    workflow/
+    classification/ or regression/
+    classification_shap/ or regression_shap/
+    overall_benchmark/
+    biomarker_reliability/
+    coexpression/
+    ppi/
+    pdf_report/
+        Publication_Report.pdf
+
+================================================================
+12. PRODUCTION PACKAGE
+================================================================
+
+BiomarkerML_Production/
+    biomarkerml.py
+    environment.yml
+    BiomarkerML_Engineering_Guide.txt
+    core/
+    engines/
+
+Production Python files: 73
+
+Input research datasets must be supplied separately.
+
+Historical results, tests, validation logs, caches and temporary
+files are excluded from the production delivery.
+
+================================================================
+END OF ENGINEERING GUIDE
+================================================================

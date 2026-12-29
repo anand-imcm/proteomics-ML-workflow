@@ -13,9 +13,11 @@ def main() -> None:
 
 
 def _main() -> None:
-    parser = common_parser("Run BiomarkerML preprocessing and visualization.")
+    parser = common_parser("Run BiomarkerML preprocessing and visualization.", input_help="Original input CSV file.")
     parser.add_argument("--methods", nargs="*", default=None, choices=["pca", "kpca", "umap", "tsne", "pls", "elasticnet", "boruta"])
     parser.add_argument("--dimensions", type=int, default=3)
+    parser.add_argument("--label", default="Label", help="Exact target column in the input CSV.")
+    parser.add_argument("--task", "--task-type", dest="task", choices=["classification", "regression"], default=None, help="Scientific task; omit to infer the target type.")
     run_preprocess(parser.parse_args())
 
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import random
 import sys
@@ -17,14 +16,17 @@ import pandas as pd
 
 from sklearn.base import clone
 from sklearn.cross_decomposition import PLSRegression
-from sklearn.ensemble import RandomForestRegressor, HistGradientBoostingRegressor
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.ensemble import RandomForestRegressor
 from sklearn.model_selection import KFold, cross_val_score
 from sklearn.neighbors import KNeighborsRegressor
-from sklearn.neural_network import MLPRegressor
+from core.sample_feasibility import ValidationIsolatedPipeline, SampleAwareMLPRegressor, mlp_validation_fraction
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVR
+from core.sample_feasibility import StructuralInfeasibility, minimum_training_feature_count, regression_oof_scores
+from core.sample_feasibility import (
+    RegressionLossOutOfRange, fit_unavailability, regression_target_dispersion, regression_validation_loss, summarize_fold_metric,
+)
 
 SCRIPT_ROOT = Path(__file__).resolve().parents[1]
 if str(SCRIPT_ROOT) not in sys.path:
@@ -32,7 +34,11 @@ if str(SCRIPT_ROOT) not in sys.path:
 
 from core.data_contracts import (
     FeatureRoles,
+    record_fold_artifacts,
+    optional_fold_biomarkers,
+    evaluation_coverage,
     RoleAwarePreprocessor,
+    feasible_preprocessing_splits,
     modeling_frame,
     preserve_dataframe_output,
     resolve_feature_roles,
@@ -41,6 +47,7 @@ from core.data_contracts import (
     imputation_fallback_reasons,
     write_reproducibility_manifest,
 )
+from core.preprocessing_cache import scoped_preprocessing
 from core.adaptive_optuna import (
     reject_legacy_n_trials,
     run_adaptive_study,
@@ -56,7 +63,7 @@ from core.publication_utils import (
     estimator_importance,
     export_outer_fold_biomarkers,
     make_elasticnet_selector,
-    plot_metric_bars,
+    write_regression_evaluation,
     plot_observed_predicted,
     plot_regression_nested_cv,
     plot_residuals,
@@ -67,7 +74,6 @@ from core.publication_utils import (
 )
 
 configure_publication_plots()
-warnings.filterwarnings("ignore")
 
 RANDOM_STATE = DEFAULT_RANDOM_STATE
 
@@ -102,14 +108,18 @@ def load_regression_data(
     *,
     return_roles: bool = False,
 ):
-    df = pd.read_csv(csv_path)
+    from core.data_contracts import model_sample_ids, read_identity_csv
+
+    df = read_identity_csv(csv_path, ("SampleID",))
     if "Label" not in df.columns:
         raise ValueError("Input CSV must contain a Label column.")
+    if df["Label"].isna().any():
+        raise ValueError("Input Label column must not contain missing target values.")
     roles = resolve_feature_roles(df, target="Label", identifier="SampleID", covariates=covariates, categorical_covariates=categorical_covariates)
-    sample_ids = df["SampleID"].astype(str) if "SampleID" in df.columns else pd.Series([f"Sample_{i+1}" for i in range(len(df))])
+    sample_ids = model_sample_ids(df)
     X = modeling_frame(df, roles)
     y = pd.to_numeric(df["Label"], errors="coerce")
-    if y.isna().any():
+    if not np.isfinite(y.to_numpy(dtype=float)).all():
         raise ValueError("Regression Label column must be numeric.")
     assert_protein_level_features(roles.biomarkers, "Regression training")
     result = (X, y.to_numpy(dtype=float), list(roles.biomarkers), sample_ids)
@@ -117,13 +127,13 @@ def load_regression_data(
 
 
 def _outer_cv(n_samples: int):
-    if n_samples < 3:
-        raise ValueError("At least three samples are required for regression cross-validation.")
+    if n_samples < 2:
+        raise StructuralInfeasibility("Regression outer CV requires at least two samples.")
     return KFold(n_splits=min(5, n_samples), shuffle=True, random_state=RANDOM_STATE)
 
 
 def _inner_cv(n_samples: int):
-    if n_samples < 6:
+    if n_samples < 2:
         return None
     return KFold(n_splits=min(3, n_samples), shuffle=True, random_state=RANDOM_STATE)
 
@@ -131,19 +141,19 @@ def _inner_cv(n_samples: int):
 def _fit_import_xgboost(params: dict[str, Any]):
     try:
         from xgboost import XGBRegressor
+    except ImportError as exc:
+        raise ImportError("XGBoost regression requires the optional 'xgboost' package; install it to run this model.") from exc
 
-        return XGBRegressor(random_state=RANDOM_STATE, n_jobs=1, tree_method="hist", objective="reg:squarederror", **params)
-    except Exception:
-        return HistGradientBoostingRegressor(random_state=RANDOM_STATE, **{k: v for k, v in params.items() if k in {"learning_rate", "max_iter", "max_leaf_nodes", "l2_regularization"}})
+    return XGBRegressor(random_state=RANDOM_STATE, n_jobs=1, tree_method="hist", objective="reg:squarederror", **params)
 
 
 def _fit_import_lightgbm(params: dict[str, Any]):
     try:
         from lightgbm import LGBMRegressor
+    except ImportError as exc:
+        raise ImportError("LightGBM regression requires the optional 'lightgbm' package; install it to run this model.") from exc
 
-        return LGBMRegressor(random_state=RANDOM_STATE, n_jobs=1, verbosity=-1, **params)
-    except Exception:
-        return HistGradientBoostingRegressor(random_state=RANDOM_STATE, **{k: v for k, v in params.items() if k in {"learning_rate", "max_iter", "max_leaf_nodes", "l2_regularization"}})
+    return LGBMRegressor(random_state=RANDOM_STATE, n_jobs=1, verbosity=-1, **params)
 
 
 def default_params(model_key: str, n_features: int, n_samples: int) -> dict[str, Any]:
@@ -180,7 +190,7 @@ def build_regressor(model_key: str, params: dict[str, Any]):
     if model_key == "Neural_Network_reg":
         params = dict(params)
         params["hidden_layer_sizes"] = decode_mlp_hidden_layer_sizes(params["hidden_layer_sizes"])
-        return MLPRegressor(
+        return SampleAwareMLPRegressor(
             activation="relu",
             solver="adam",
             early_stopping=True,
@@ -221,10 +231,10 @@ def build_pipeline(
             selector=selector,
         ))]
     steps.append(("regressor", build_regressor(model_key, params)))
-    return Pipeline(steps)
+    return ValidationIsolatedPipeline(steps) if model_key == "Neural_Network_reg" else Pipeline(steps)
 
 
-def _suggest_params(trial, model_key: str, n_features: int, n_samples: int) -> dict[str, Any]:
+def _suggest_params(trial, model_key: str, n_features: int, n_samples: int, *, min_fit_samples: int | None = None) -> dict[str, Any]:
     if model_key == "Random_Forest_reg":
         return {
             "n_estimators": trial.suggest_int("n_estimators", 300, 900, step=100),
@@ -261,7 +271,7 @@ def _suggest_params(trial, model_key: str, n_features: int, n_samples: int) -> d
         }
     if model_key == "KNN_reg":
         return {
-            "n_neighbors": trial.suggest_int("n_neighbors", 1, max(2, min(15, n_samples - 1))),
+            "n_neighbors": trial.suggest_int("n_neighbors", 1, max(1, min(15, n_samples - 1, min_fit_samples if min_fit_samples is not None else n_samples))),
             "weights": trial.suggest_categorical("weights", ["uniform", "distance"]),
             "metric": trial.suggest_categorical("metric", ["minkowski", "manhattan"]),
         }
@@ -274,9 +284,15 @@ def _suggest_params(trial, model_key: str, n_features: int, n_samples: int) -> d
             "learning_rate_init": trial.suggest_float("learning_rate_init", 1e-4, 5e-3, log=True),
         }
     if model_key == "PLS_reg":
-        upper = max(1, min(n_features, n_samples - 1, 10))
+        sample_limit = min_fit_samples if min_fit_samples is not None else n_samples
+        upper = max(1, min(n_features, n_samples - 1, sample_limit - 1, 10))
         return {"n_components": trial.suggest_int("n_components", 1, upper)}
     return default_params(model_key, n_features, n_samples)
+
+
+@scoped_preprocessing("Regression tuning and fold feasibility")
+def _negative_validation_rmse(estimator, X, y):
+    return -regression_validation_loss(y, estimator.predict(X), root=True)
 
 
 def tune_params(
@@ -298,19 +314,43 @@ def tune_params(
     inner_cv = _inner_cv(len(y))
     fallback = default_params(model_key, X.shape[1], X.shape[0])
     if inner_cv is None:
-        return fallback
+        raise StructuralInfeasibility(f"{model_key}: inner regression CV requires at least two training samples.")
+    inner_splits = feasible_preprocessing_splits(X, roles, inner_cv.split(X, y))
+    if model_key == "PLS_reg":
+        inner_splits = [(train, valid) for train, valid in inner_splits if len(train) >= 2]
+        if not inner_splits:
+            raise StructuralInfeasibility("PLS regression requires at least two training samples per inner fold.")
+    if model_key == "Neural_Network_reg":
+        feasible = []
+        feasibility_pipeline = build_pipeline(model_key, feature_selection, fallback, roles, imputation)
+        for train, valid in inner_splits:
+            try:
+                feasibility_pipeline.check_training_feasibility(X.iloc[train], np.asarray(y)[train])
+            except StructuralInfeasibility:
+                continue
+            feasible.append((train, valid))
+        inner_splits = feasible
+        if not inner_splits:
+            raise StructuralInfeasibility("MLP regression has no feasible inner fitting fold with independent validation R2.")
+    min_fit_samples = min(len(train) for train, _ in inner_splits)
     try:
         import optuna
         optuna.logging.set_verbosity(optuna.logging.WARNING)
-    except Exception:
-        return fallback
+    except ImportError as exc:
+        raise ImportError("Regression tuning requires optuna.") from exc
+
+    candidate_features = X.shape[1]
+    if model_key == "PLS_reg" and roles is not None:
+        preprocessor = RoleAwarePreprocessor(roles.biomarkers, roles.numeric_covariates, roles.categorical_covariates, imputation=imputation)
+        candidate_features = minimum_training_feature_count(preprocessor, X, y, [*inner_splits, (np.arange(len(y)), [])])
 
     def objective(trial):
-        params = _suggest_params(trial, model_key, X.shape[1], X.shape[0])
+        params = _suggest_params(trial, model_key, candidate_features, X.shape[0], min_fit_samples=min_fit_samples)
         pipe = build_pipeline(model_key, feature_selection, params, roles, imputation)
-        scores = cross_val_score(pipe, X, y, cv=inner_cv, scoring="neg_root_mean_squared_error", n_jobs=1, error_score=np.nan)
-        value = float(np.nanmean(scores))
-        return value
+        scores = cross_val_score(pipe, X, y, cv=inner_splits, scoring=_negative_validation_rmse, n_jobs=1, error_score="raise")
+        if not np.isfinite(scores).all():
+            raise ValueError(f"{model_key}: non-finite inner CV scores.")
+        return summarize_fold_metric(scores)[0]
 
     study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=RANDOM_STATE))
     report = run_adaptive_study(
@@ -323,7 +363,7 @@ def tune_params(
         direction="maximize",
         tolerance=tolerance_for_objective(
             "neg_root_mean_squared_error",
-            scale_floor=max(float(np.nanstd(y)), np.finfo(float).eps),
+            scale_floor=max(regression_target_dispersion(y, root=True), np.finfo(float).eps),
         ),
         seed=RANDOM_STATE,
         study_id=study_id or f"regression-{model_key}-{study_scope}",
@@ -335,10 +375,6 @@ def tune_params(
     return study.best_params if study.best_params else fallback
 
 
-def _r2(y_true, y_pred):
-    return float(r2_score(y_true, y_pred)) if len(y_true) > 1 else float("nan")
-
-
 def _transformed_matrix(pipeline: Pipeline, X: pd.DataFrame) -> tuple[np.ndarray, list[str], str]:
     preprocessor = pipeline.named_steps.get("preprocessor")
     names = list(preprocessor.get_feature_names_out()) if preprocessor is not None else selected_feature_names_from_pipeline(pipeline, X.columns.tolist())
@@ -348,7 +384,7 @@ def _transformed_matrix(pipeline: Pipeline, X: pd.DataFrame) -> tuple[np.ndarray
         current = step.transform(current)
     matrix = np.asarray(current)
     if len(names) != matrix.shape[1]:
-        names = [f"Protein_{i+1}" for i in range(matrix.shape[1])]
+        raise ValueError("Regression model feature identities do not match the transformed feature axis.")
     assert_protein_level_features(names, "Regression model explanation")
     return matrix, names, feature_source
 
@@ -363,9 +399,6 @@ def _plot_residuals(prefix: str, model_key: str, y_true, y_pred, suffix: str) ->
 
 def _plot_metrics(prefix: str, model_key: str, fold_metrics: pd.DataFrame) -> None:
     plot_regression_nested_cv(fold_metrics, f"{MODEL_SPECS[model_key].public_name} Nested CV", f"{prefix}_{model_key}_metrics_line_plot.png")
-    metrics = ["RMSE", "MAE", "R2"]
-    values = [float(pd.to_numeric(fold_metrics[metric], errors="coerce").mean()) for metric in metrics]
-    plot_metric_bars(metrics, values, f"{MODEL_SPECS[model_key].public_name} Evaluation Metrics", f"{prefix}_{model_key}_metrics.png")
 
 
 def train_regression_model(
@@ -376,7 +409,7 @@ def train_regression_model(
     imputation: str = "median",
     covariates: list[str] | None = None,
     categorical_covariates: list[str] | None = None,
-) -> Pipeline:
+) -> Pipeline | None:
     set_seed()
     if model_key not in MODEL_SPECS:
         raise ValueError(f"Unsupported regression model: {model_key}")
@@ -387,7 +420,11 @@ def train_regression_model(
         feature_selection = "none"
     print(f"Running {MODEL_SPECS[model_key].public_name} with feature_selection={feature_selection}")
 
-    outer = _outer_cv(len(y))
+    plan_reason = ""
+    try:
+        outer_splits = list(_outer_cv(len(y)).split(X))
+    except StructuralInfeasibility as exc:
+        outer_splits, plan_reason = [], str(exc)
     fold_rows = []
     pred_frames = []
     all_true = []
@@ -395,41 +432,47 @@ def train_regression_model(
     best_params_by_fold = []
     tuning_reports: list[dict[str, Any]] = []
     missingness_folds = []
+    fold_coverage = []
 
-    for fold, (train_idx, test_idx) in enumerate(outer.split(X), start=1):
+    for fold, (train_idx, test_idx) in enumerate(outer_splits, start=1):
         X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
         y_train, y_test = y[train_idx], y[test_idx]
-        params = tune_params(
-            model_key,
-            X_train,
-            y_train,
-            feature_selection,
-            roles=roles,
-            imputation=imputation,
-            study_scope="outer_fold",
-            outer_fold=fold,
-            study_id=f"regression-{model_key}-outer-fold-{fold}",
-            provenance_path=f"{prefix}_{model_key}_fold{fold}_optuna_study.json",
-            tuning_reports=tuning_reports,
-        )
+        coverage = {"fold": fold, "test_sample_ids": sample_ids.iloc[test_idx].astype(str).tolist(),
+                    "train_sample_ids": sample_ids.iloc[train_idx].astype(str).tolist(),
+                    "status": "available", "reason": ""}
+        fold_coverage.append(coverage)
+        try:
+            params = tune_params(
+                model_key,
+                X_train,
+                y_train,
+                feature_selection,
+                roles=roles,
+                imputation=imputation,
+                study_scope="outer_fold",
+                outer_fold=fold,
+                study_id=f"regression-{model_key}-outer-fold-{fold}",
+                provenance_path=f"{prefix}_{model_key}_fold{fold}_optuna_study.json",
+                tuning_reports=tuning_reports,
+            )
+            model = build_pipeline(model_key, feature_selection, params, roles, imputation)
+            model.fit(X_train, y_train)
+            y_pred = np.asarray(model.predict(X_test))
+            if y_pred.ndim == 2 and y_pred.shape[1] == 1:
+                y_pred = y_pred[:, 0]
+            scores = regression_oof_scores(y_test, y_pred, include_mse=True)
+        except (StructuralInfeasibility, RegressionLossOutOfRange) as exc:
+            coverage.update(status=fit_unavailability(exc), reason=str(exc))
+            continue
         best_params_by_fold.append(params)
-        model = build_pipeline(model_key, feature_selection, params, roles, imputation)
-        model.fit(X_train, y_train)
         missingness_folds.append(model.named_steps["preprocessor"].biomarker_diagnostics(fold))
-        export_outer_fold_biomarkers(prefix, model_key, fold, model, feature_names)
-        y_pred = np.asarray(model.predict(X_test)).ravel()
-        mse = mean_squared_error(y_test, y_pred)
-        rmse = math.sqrt(mse)
-        mae = mean_absolute_error(y_test, y_pred)
-        r2 = _r2(y_test, y_pred)
+        with optional_fold_biomarkers(coverage):
+            export_outer_fold_biomarkers(prefix, model_key, fold, model, feature_names)
         fold_rows.append(
             {
                 "Model": model_key,
                 "Fold": fold,
-                "MSE": float(mse),
-                "RMSE": float(rmse),
-                "MAE": float(mae),
-                "R2": r2,
+                **scores,
                 "Number_of_Train_Samples": int(len(train_idx)),
                 "Number_of_Test_Samples": int(len(test_idx)),
             }
@@ -443,66 +486,81 @@ def train_regression_model(
             }
         )
         fold_pred.to_csv(f"{prefix}_{model_key}_fold{fold}_predictions.csv", index=False)
+        record_fold_artifacts(coverage, f"{prefix}_{model_key}_fold{fold}_predictions.csv",
+                              f"{prefix}_{model_key}_fold{fold}_biomarkers.csv")
         pred_frames.append(fold_pred)
         _plot_prediction(prefix, model_key, y_test, y_pred, f"fold{fold}_prediction")
         _plot_residuals(prefix, model_key, y_test, y_pred, f"fold{fold}_residuals")
         all_true.append(y_test)
         all_pred.append(y_pred)
 
-    y_true_all = np.concatenate(all_true)
-    y_pred_all = np.concatenate(all_pred)
-    fold_metrics = pd.DataFrame(fold_rows)
-    fold_metrics.to_csv(f"{prefix}_{model_key}_outer_fold_metrics.csv", index=False)
-    fold_metrics.to_csv(f"{prefix}_{model_key}_model_performance_metrics.csv", index=False)
-    predictions = pd.concat(pred_frames, ignore_index=True)
-    predictions.to_csv(f"{prefix}_{model_key}_predictions.csv", index=False)
-    np.save(f"{prefix}_{model_key}_X.npy", X.values)
-    np.save(f"{prefix}_{model_key}_y_true.npy", y_true_all)
-    np.save(f"{prefix}_{model_key}_y_pred.npy", y_pred_all)
-    np.save(f"{prefix}_{model_key}_feature_names.npy", np.asarray(feature_names, dtype=object))
-    _plot_metrics(prefix, model_key, fold_metrics)
-    _plot_prediction(prefix, model_key, y_true_all, y_pred_all, "overall_prediction")
-    _plot_residuals(prefix, model_key, y_true_all, y_pred_all, "overall_residuals")
+    if all_true:
+        y_true_all = np.concatenate(all_true)
+        y_pred_all = np.concatenate(all_pred)
+        fold_metrics = pd.DataFrame(fold_rows)
+        fold_metrics.to_csv(f"{prefix}_{model_key}_outer_fold_metrics.csv", index=False)
+        fold_metrics.to_csv(f"{prefix}_{model_key}_model_performance_metrics.csv", index=False)
+        predictions = pd.concat(pred_frames, ignore_index=True)
+        predictions.to_csv(f"{prefix}_{model_key}_predictions.csv", index=False)
+        np.save(f"{prefix}_{model_key}_X.npy", X.values)
+        np.save(f"{prefix}_{model_key}_y_true.npy", y_true_all)
+        np.save(f"{prefix}_{model_key}_y_pred.npy", y_pred_all)
+        np.save(f"{prefix}_{model_key}_feature_names.npy", np.asarray(feature_names, dtype=object))
+        _plot_metrics(prefix, model_key, fold_metrics)
+        _plot_prediction(prefix, model_key, y_true_all, y_pred_all, "overall_prediction")
+        _plot_residuals(prefix, model_key, y_true_all, y_pred_all, "overall_residuals")
+
+        write_regression_evaluation(f"{prefix}_{model_key}", {
+                "Model": model_key,
+                **regression_oof_scores(y_true_all, y_pred_all, include_mse=True),
+        }, fold_metrics)
 
     write_missingness_qc(prefix + "_" + model_key, X, roles, missingness_folds)
 
-    final_params = tune_params(
-        model_key,
-        X,
-        y,
-        feature_selection,
-        roles=roles,
-        imputation=imputation,
-        study_scope="final_full_development",
-        study_id=f"regression-{model_key}-final",
-        provenance_path=f"{prefix}_{model_key}_final_optuna_study.json",
-        tuning_reports=tuning_reports,
-    )
-    final_model = build_pipeline(model_key, feature_selection, final_params, roles, imputation)
-    final_model.fit(X, y)
-    joblib.dump(final_model, f"{prefix}_{model_key}_best_model.pkl")
-    joblib.dump((X, y, roles), f"{prefix}_{model_key}_data.pkl")
-    X_final, final_names, _ = _transformed_matrix(final_model, X)
-    pd.DataFrame(X_final, columns=final_names).assign(Label=y).to_csv(f"{prefix}_{model_key}_transformed_features.csv", index=False)
-    with open(f"{prefix}_{model_key}_best_params.json", "w", encoding="utf-8") as handle:
-        json.dump({"final": final_params, "outer_folds": best_params_by_fold, "feature_selection": feature_selection, "imputation": imputation, "feature_roles": roles.__dict__, "adaptive_tuning": tuning_reports}, handle, indent=2)
+    final_fit = {"status": "available", "reason": ""}
+    try:
+        final_params = tune_params(
+            model_key,
+            X,
+            y,
+            feature_selection,
+            roles=roles,
+            imputation=imputation,
+            study_scope="final_full_development",
+            study_id=f"regression-{model_key}-final",
+            provenance_path=f"{prefix}_{model_key}_final_optuna_study.json",
+            tuning_reports=tuning_reports,
+        )
+        final_model = build_pipeline(model_key, feature_selection, final_params, roles, imputation)
+        from core.preprocessing_cache import measured_final_fit
+
+        with measured_final_fit(model_key):
+            final_model.fit(X, y)
+    except (StructuralInfeasibility, RegressionLossOutOfRange) as exc:
+        final_model = final_params = None
+        final_fit = {"status": fit_unavailability(exc), "reason": str(exc)}
+    else:
+        joblib.dump(final_model, f"{prefix}_{model_key}_best_model.pkl")
+        from core.data_contracts import fitted_sample_frame
+
+        fitted_raw = fitted_sample_frame(X, sample_ids if roles.identifier else None, csv_path)
+        joblib.dump((fitted_raw, y, roles), f"{prefix}_{model_key}_data.pkl")
+        X_final, final_names, _ = _transformed_matrix(final_model, X)
+        pd.DataFrame(X_final, columns=final_names).assign(Label=y).to_csv(f"{prefix}_{model_key}_transformed_features.csv", index=False)
+        with open(f"{prefix}_{model_key}_best_params.json", "w", encoding="utf-8") as handle:
+            json.dump({"final": final_params, "outer_folds": best_params_by_fold, "feature_selection": feature_selection, "imputation": imputation, "feature_roles": roles.__dict__, "adaptive_tuning": tuning_reports}, handle, indent=2)
     write_reproducibility_manifest(
         f"{prefix}_{model_key}_manifest.json", input_path=csv_path, task="regression", model=model_key,
         seed=RANDOM_STATE, roles=roles, imputation=imputation, final_hyperparameters=final_params,
-        artifacts=[f"{prefix}_{model_key}_predictions.csv", f"{prefix}_{model_key}_best_model.pkl"],
+        artifacts=([f"{prefix}_{model_key}_predictions.csv"] if all_true else [])
+                  + ([f"{prefix}_{model_key}_best_model.pkl", f"{prefix}_{model_key}_data.pkl"] if final_model is not None else []),
+        evaluation_coverage=evaluation_coverage(fold_coverage, reason=plan_reason),
+        final_fit=final_fit,
         imputation_fallbacks=imputation_fallback_reasons(missingness_folds),
         tuning_studies=tuning_reports,
     )
-    pd.DataFrame([
-        {
-            "Model": model_key,
-            "MSE": float(mean_squared_error(y_true_all, y_pred_all)),
-            "RMSE": float(math.sqrt(mean_squared_error(y_true_all, y_pred_all))),
-            "MAE": float(mean_absolute_error(y_true_all, y_pred_all)),
-            "R2": _r2(y_true_all, y_pred_all),
-            "MetricScope": "Pooled outer-fold out-of-fold predictions",
-        }
-    ]).to_csv(f"{prefix}_{model_key}_final_validation_metrics.csv", index=False)
+    if final_model is None:
+        return None
 
     from engines.reliability.learning_curves import generate_learning_curves
 
