@@ -100,6 +100,7 @@ class WorkflowState:
     stage_timing: dict[str, dict[str, str]] = field(default_factory=dict)
     preprocessing_tuning_artifacts: dict[str, Path] = field(default_factory=dict)
     coexpression_artifact: Path | None = None
+    requested_models: tuple[str, ...] | None = None
 
     @property
     def manifest_path(self) -> Path:
@@ -263,6 +264,9 @@ def run_exploratory_analysis(state: WorkflowState) -> None:
 
 
 def run_prediction(state: WorkflowState) -> None:
+    if state.requested_models is None:
+        state.requested_models = tuple(state.models)
+
     def action() -> str | None:
         available = _run_prediction(state.args, require_input_csv(state), state.prefix, state.models, workflow_jobs(state))
         if available is not None:
@@ -557,6 +561,9 @@ def write_workflow_manifest(state: WorkflowState) -> None:
         {"RecordType": "Parameter", "Name": "CoexpressionCorrelationMethod", "Value": "spearman", "Status": "", "Detail": "Independent signed Spearman analysis"},
         {"RecordType": "Parameter", "Name": "ExpandedLimitApplied", "Value": False, "Status": "", "Detail": "Legacy count limit is not applied by direct-only expansion"},
     ]
+    if state.requested_models is not None:
+        rows.append({"RecordType": "Parameter", "Name": "RequestedModels", "Value": ";".join(state.requested_models),
+                     "Status": "", "Detail": "Original Prediction requests; Models is the retained execution scope."})
     manifest_json = state.manifest_path.with_suffix(".json")
     tuning_references = [
         os.path.relpath(path, start=manifest_json.parent)

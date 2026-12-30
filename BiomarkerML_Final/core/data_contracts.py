@@ -724,7 +724,8 @@ def read_protein_evidence(path: str | os.PathLike[str]) -> pd.DataFrame:
     keys = ("Protein", "Feature", "Source", "Target", "ConnectedSeedProtein", "SelectedProtein",
             "CoexpressedProtein", "ProteinA", "ProteinB", "SampleID", "InputSHA256", "ClassName", "ClassFigureKey",
             "GeneSymbol", "DisplayFeature", "DisplayLabel", "UniProtID", "EntrezID", "STRINGID", "STRINGPreferredName",
-            "SourceSTRINGID", "TargetSTRINGID", "ExpandedProtein", "TopHubProtein")
+            "SourceSTRINGID", "TargetSTRINGID", "ExpandedProtein", "TopHubProtein", "Model", "FoldKey",
+            "SupportingModels", "ImportanceSource", "Importance_Source", "AttributionSource")
     text = ("AttributionScale", "FeatureRole", "FoldAttributionScale", "FinalAttributionScale")
     flags = ("IsTrueSHAP", *_POSITIVE_SHAP_FLAGS)
     table = read_identity_csv(path, keys, dtype=dict.fromkeys((*text, *flags), "string"))

@@ -533,6 +533,48 @@ def _plot_model_stability_bars(folds: pd.DataFrame, prefix: str, top: int = 20) 
         )
 
 
+_EVIDENCE_TEXT = frozenset("""
+    Protein Feature Model FoldKey SupportingModels ConsensusSupportingModels
+    ImportanceSource Importance_Source ImportanceType AttributionSource AttributionScale
+    FoldAttributionScale FinalAttributionScale FoldImportanceSource FinalImportanceSource
+    AttributionScope FeatureRole ImportanceBasis TrueSHAPSupportingModels
+    ComparisonGroup AnalysisMode ContributingModels PerformanceSelectedModels Task
+""".split())
+_EVIDENCE_FLAGS = frozenset("""
+    IsTrueSHAP Recommended RecommendedCandidate HasPositiveTrueSHAPEvidence
+    HasPositiveFoldTrueSHAPEvidence HasPositiveFinalTrueSHAPEvidence
+""".split())
+_EVIDENCE_COUNTS = frozenset("""
+    Fold Frequency NumberSupportingModels EvaluatedBiomarkerFolds BiomarkerFoldSupportCount
+    FoldEvidenceModels EvaluatedSelectionModels EvaluatedAttributionModels AttributionModelCount
+    ConsensusNumberSupportingModels PositiveTrueSHAPModelCount ValidAttributionFolds
+    ValidTrueSHAPFolds FoldAttributionModelCount FinalAttributionModelCount
+    PositiveFoldTrueSHAPModelCount PositiveFinalTrueSHAPModelCount
+""".split())
+
+
+def _empty_evidence(columns):
+    return pd.DataFrame({
+        name: pd.Series(dtype=("object" if name in _EVIDENCE_TEXT else
+                               "boolean" if name in _EVIDENCE_FLAGS else
+                               "Int64" if name in _EVIDENCE_COUNTS else "float64"))
+        for name in columns
+    })
+
+
+def _remove_owned_reliability_figures(prefix, stems):
+    from core.publication_utils import PLOT_FORMATS
+
+    base = Path(prefix)
+    for stem in stems:
+        for suffix in (*PLOT_FORMATS, "tif", "figure-formats.json"):
+            owned = base.with_name(f"{base.name}_{stem}.{suffix}")
+            alias = base.with_name(f"{stem}.{suffix}")
+            if owned.is_file() and alias.is_file() and file_sha256(owned) == file_sha256(alias):
+                alias.unlink()
+            owned.unlink(missing_ok=True)
+
+
 def _stability_frequency(folds, evaluated_folds):
     columns = ["Model", "FoldKey", "Protein", "Rank", "ImportanceValue", "Importance_Source", "AttributionScale"]
     folds = folds.reindex(columns=columns).copy()
@@ -574,12 +616,21 @@ def _stability_frequency(folds, evaluated_folds):
     freq["IsTrueSHAP"] = freq["ImportanceSource"].eq("SHAP")
     freq["MeanSHAP"] = freq["MeanImportance"].where(freq["IsTrueSHAP"])
     freq = freq.sort_values(["BiomarkerStabilityScore", "Frequency", "MeanImportance"], ascending=False)
-    return freq
+    return _empty_evidence(freq.columns) if freq.empty else freq
 
 
 def run_stability(prefix: str, top_n: int = 200) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     folds = _load_fold_biomarkers(prefix, top_n=top_n, optional=True)
     if folds.empty and not folds.attrs.get("declared_fold_keys"):
+        base = Path(prefix)
+        model_stems = {path.name[len(base.name) + 1:].split(".", 1)[0]
+                       for path in base.parent.glob(f"{base.name}_*_top_marker_stability.*")}
+        _remove_owned_reliability_figures(
+            prefix, {"stability_heatmap", "jaccard_matrix", "rank_correlation_matrix", "biomarker_frequency_plot",
+                     *model_stems},
+        )
+        for stem in ("jaccard_matrix", "spearman_rank_correlation_matrix", "kendall_tau_matrix", *model_stems):
+            base.with_name(f"{base.name}_{stem}.csv").unlink(missing_ok=True)
         empty = pd.DataFrame([{"Status": "No outer-fold biomarker records were found."}])
         empty.to_csv(f"{prefix}_stability_matrix.csv", index=False)
         empty.to_csv(f"{prefix}_biomarker_frequency.csv", index=False)
@@ -1243,7 +1294,7 @@ def _load_fold_importance(prefix: str, *, folds=None) -> dict[str, pd.DataFrame]
                "HasPositiveTrueSHAPEvidence", "WithinModelImportance", "ValidAttributionFolds", "AttributionScale",
                "ObservedFoldMeanAbsSHAP", "ValidTrueSHAPFolds"]
     # A model with successful empty selections has measured absence, not missing attribution.
-    tables = {model: pd.DataFrame(columns=columns) for model in folds.attrs.get("model_fold_counts", {})}
+    tables = {model: _empty_evidence(columns) for model in folds.attrs.get("model_fold_counts", {})}
     if folds.empty:
         return tables
     for model, group in folds.groupby("Model"):
@@ -1299,7 +1350,7 @@ def _available_model_attribution(final_tables, fold_tables):
 
     def source(table):
         if table.empty:
-            return pd.DataFrame(columns=["MeanImportance", "MeanSHAP", "Rank", "IsTrueSHAP",
+            return _empty_evidence(["MeanImportance", "MeanSHAP", "Rank", "IsTrueSHAP",
                                          "ImportanceType", "ImportanceSource", "WithinModelImportance",
                                          "HasPositiveTrueSHAPEvidence", "ValidAttributionFolds",
                                          "ObservedFoldMeanAbsSHAP", "ValidTrueSHAPFolds",
@@ -1321,8 +1372,8 @@ def _available_model_attribution(final_tables, fold_tables):
         fold_relative = pd.to_numeric(fold["WithinModelImportance"])
         final_relative = pd.to_numeric(fitted["WithinModelImportance"])
         use_fold = fold_relative.notna()
-        fold_positive = fold["HasPositiveTrueSHAPEvidence"].eq(True)
-        final_positive = fitted["HasPositiveTrueSHAPEvidence"].eq(True)
+        fold_positive = fold["HasPositiveTrueSHAPEvidence"].eq(True).fillna(False)
+        final_positive = fitted["HasPositiveTrueSHAPEvidence"].eq(True).fillna(False)
         records = pd.DataFrame({
             "Model": name,
             "FoldNormalizedImportance": fold_relative,
@@ -1426,7 +1477,8 @@ def _group_stability(folds, models):
     count = sum(len(indices) for model, indices in membership.items() if model in model_ids)
     subset = folds.reindex(columns=["Model", "Fold", "Protein", "Rank", "ImportanceValue", "Importance_Source", "AttributionScale"])
     subset = subset.loc[subset["Model"].map(_model_identity).isin(model_ids)].copy()
-    subset["FoldKey"] = [_fold_key(row) for _, row in subset.iterrows()]
+    subset["FoldKey"] = pd.Series([_fold_key(row) for _, row in subset.iterrows()],
+                                  index=subset.index, dtype=object)
     return _stability_frequency(subset, count), count
 
 
@@ -1445,17 +1497,17 @@ def _group_biomarker_consensus(resolved, scope, stability):
     if len(candidates) != len({_model_identity(model) for model in candidates}):
         raise ValueError("Duplicate contributing model identity in Consensus group.")
     if len(candidates) < 2:
-        return pd.DataFrame(columns=_CONSENSUS_COLUMNS)
+        return _empty_evidence(_CONSENSUS_COLUMNS)
     combined = _relative_attribution_records(resolved)
     if combined.empty:
-        return pd.DataFrame(columns=_CONSENSUS_COLUMNS)
+        return _empty_evidence(_CONSENSUS_COLUMNS)
     # Legacy rank-only selections are valid stability evidence, not measured attribution.
     selection = combined.groupby("Protein")["Model"].agg(SupportingModels=_supporting_model_list,
                                                          NumberSupportingModels="nunique")
     combined = combined.loc[combined["WithinModelImportance"].notna()]
     attribution_models = combined["Model"].nunique()
     if attribution_models < 2:
-        return pd.DataFrame(columns=_CONSENSUS_COLUMNS)
+        return _empty_evidence(_CONSENSUS_COLUMNS)
     consensus = combined.groupby("Protein").agg(
         MeanRank=("Rank", "mean"),
         RankSD=("Rank", "std"),
@@ -1563,7 +1615,7 @@ def run_consensus(prefix: str, task: str = "classification") -> tuple[pd.DataFra
                                       AttributionScope=scope, ImportanceBasis="within_model_normalized").merge(
             stability, on="Protein", how="left", validate="one_to_one")
     else:
-        consensus = pd.DataFrame(columns=_CONSENSUS_COLUMNS)
+        consensus = _empty_evidence(_CONSENSUS_COLUMNS)
     consensus["EvaluatedBiomarkerFolds"] = fold_count
     if fold_count:
         consensus["BiomarkerFoldSupportCount"] = consensus["BiomarkerFoldSupportCount"].fillna(0).astype(int)
@@ -1702,7 +1754,8 @@ def run_recommended(prefix: str, *, task: str | None = None) -> pd.DataFrame:
         if (consensus is None or not {"AnalysisMode", "ContributingModels", "Task", "ConsensusScore"}.issubset(consensus)
                 or not consensus["AnalysisMode"].eq(mode).all() or not consensus["Task"].eq(task).all()
                 or not consensus["ContributingModels"].eq(";".join(contributing)).all()
-                or (mode != "multi_model" and consensus["ConsensusScore"].notna().any())):
+                or (mode != "multi_model" and consensus["ConsensusScore"].notna().any())
+                or (mode == "unavailable" and not consensus.empty)):
             raise ValueError("Canonical biomarker table contradicts its declared analysis.")
         folds = _load_fold_biomarkers(prefix, top_n=None, optional=True)
         stability_models = summary.loc[summary["Metric"].eq("Selection Evidence Models"), "Value"].fillna("").tolist()
@@ -1724,13 +1777,13 @@ def run_recommended(prefix: str, *, task: str | None = None) -> pd.DataFrame:
     components = [frame.assign(AttributionScope=scope) for scope, tables in
                   (("final_model_attribution", final_tables), ("outer_fold_biomarker_evidence", fold_tables))
                   for frame in tables.values()]
-    evidence = (pd.concat(components, ignore_index=True) if components else pd.DataFrame(
-        columns=["Model", "Protein", "MeanImportance", "Rank", "ImportanceSource", "IsTrueSHAP", "AttributionScope"]))
+    evidence = (pd.concat(components, ignore_index=True) if components else _empty_evidence(
+        ["Model", "Protein", "MeanImportance", "Rank", "ImportanceSource", "IsTrueSHAP", "AttributionScope"]))
     evidence.to_csv(f"{prefix}_independent_biomarker_evidence.csv", index=False)
     mixed_sources = analysis is None and _mixed_attribution_sources(prefix, task, importance_tables)
     model_evidence = _relative_attribution_records(importance_tables.items())
     if model_evidence.empty:
-        model_evidence = pd.DataFrame(columns=["Model", "Protein", "AttributionSource", "WithinModelImportance",
+        model_evidence = _empty_evidence(["Model", "Protein", "AttributionSource", "WithinModelImportance",
                                                "FoldNormalizedImportance", "FinalNormalizedImportance", "ValidAttributionFolds"])
     model_evidence.to_csv(f"{prefix}_model_attribution_evidence.csv", index=False)
     importance_df = pd.DataFrame() if mixed_sources else model_evidence
@@ -1759,12 +1812,13 @@ def run_recommended(prefix: str, *, task: str | None = None) -> pd.DataFrame:
             importance_summary["MeanImportance"] = np.nan
         importance_summary["MeanSHAP"] = importance_summary["MeanImportance"].where(importance_summary["IsTrueSHAP"])
     else:
-        importance_summary = pd.DataFrame(columns=["Protein", "MeanImportance", "MeanSHAP", "MeanRank", "SupportingModels", "IsTrueSHAP", "ImportanceType", "ImportanceSource"])
-    proteins = set(importance_summary.get("Protein", []))
-    if consensus is not None and "Protein" in consensus.columns:
-        proteins |= set(consensus["Protein"].astype(str))
-    if frequency is not None and "Protein" in frequency.columns:
-        proteins |= set(frequency["Protein"].astype(str))
+        importance_summary = _empty_evidence(["Protein", "MeanImportance", "MeanSHAP", "MeanRank", "SupportingModels", "IsTrueSHAP", "ImportanceType", "ImportanceSource"])
+    proteins = set()
+    for table in (importance_summary, consensus, frequency):
+        if table is not None and "Protein" in table:
+            if table["Protein"].isna().any():
+                raise ValueError("Missing protein identity in Recommendation evidence.")
+            proteins.update(table["Protein"])
     recommended = pd.DataFrame({"Protein": pd.Series(sorted(proteins), dtype=object)})
     recommended = recommended.merge(importance_summary, on="Protein", how="left", validate="one_to_one")
     scoped_folds = {name: table for name, table in fold_tables.items() if analysis is None or _model_identity(name) in identities}
@@ -1830,9 +1884,13 @@ def run_recommended(prefix: str, *, task: str | None = None) -> pd.DataFrame:
         recommended["AnalysisMode"] = mode
         recommended["ContributingModels"] = ";".join(contributing)
         recommended["PerformanceSelectedModels"] = ";".join(selected)
-        recommended = _score_recommendations(recommended, single_model=mode == "single_model")
+        if mode == "unavailable":
+            if not recommended.empty:
+                raise ValueError("Unavailable canonical biomarker analysis contains Recommendation candidates.")
+        else:
+            recommended = _score_recommendations(recommended, single_model=mode == "single_model")
         # Keep a valid empty artifact for the historical group-output interface.
-        pd.DataFrame(columns=["ComparisonGroup", "Protein", "NormalizedImportance", "ConsensusScore",
+        _empty_evidence(["ComparisonGroup", "Protein", "NormalizedImportance", "ConsensusScore",
                               "StabilityScore", "RecommendedBiomarkerScore"]).to_csv(
             f"{prefix}_{GROUP_RECOMMENDATION_SUFFIX}", index=False)
     elif consensus is not None and not consensus.empty and "ComparisonGroup" in consensus:
@@ -1854,14 +1912,18 @@ def run_recommended(prefix: str, *, task: str | None = None) -> pd.DataFrame:
                     "PositiveTrueSHAPModelCount", "TrueSHAPSupportingModels",
                     "AnalysisMode", "PerformanceSelectedModels", "ConsensusNumberSupportingModels",
                     *_ATTRIBUTION_SOURCE_COUNTS))
-    recommended = recommended[[c for c in columns if c in recommended.columns]]
+    recommended = (_empty_evidence(columns) if mode == "unavailable" else
+                   recommended[[c for c in columns if c in recommended.columns]])
     recommended.to_csv(f"{prefix}_recommended_biomarkers.csv", index=False)
-    _plot_bar(recommended, "RecommendedBiomarkerScore", "Protein", "Recommended Biomarkers",
-              f"{prefix}_recommended_biomarkers.png",
-              subtitle=("Selected-model normalized importance and stability (no cross-model consensus)."
-                        if mode == "single_model" else
-                        "Integrated protein-level model attribution, stability, and consensus support."),
-              display_names=_reliability_display_names(prefix, recommended["Protein"]))
+    if recommended.empty:
+        _remove_owned_reliability_figures(prefix, ("recommended_biomarkers",))
+    else:
+        _plot_bar(recommended, "RecommendedBiomarkerScore", "Protein", "Recommended Biomarkers",
+                  f"{prefix}_recommended_biomarkers.png",
+                  subtitle=("Selected-model normalized importance and stability (no cross-model consensus)."
+                            if mode == "single_model" else
+                            "Integrated protein-level model attribution, stability, and consensus support."),
+                  display_names=_reliability_display_names(prefix, recommended["Protein"]))
     output = Path(f"{prefix}_{GROUP_RECOMMENDATION_SUFFIX}")
     record.write_text(json.dumps({
         "prefix": Path(prefix).name, "task": task, "contract": GROUP_RECOMMENDATION_CONTRACT,

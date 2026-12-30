@@ -1824,6 +1824,441 @@ def _report_tasks(prefix: str | None) -> tuple[str, ...]:
     return (task,) if task in {"classification", "regression"} else ()
 
 
+def _report_model_execution_status(path, dataset, task, retained, requested):
+    from core.data_contracts import file_sha256
+    from core.sample_feasibility import MODEL_FIT_STATES
+    from core.task_interfaces import supported_models
+
+    if not path.exists() and not path.is_symlink():
+        if requested is not None:
+            raise ValueError(f"Missing requested-model execution inventory: {path}")
+        return {}
+    table = _read_csv(str(path))
+    columns = {"Status", "Reason", "OOFStatus", "FinalFitStatus", "FinalFitReason", "EvaluatedSamples", "EvaluatedFolds"}
+    if requested is None and not columns.intersection(table.columns):
+        return {}  # Legacy localization sometimes supplies only model/input identifiers.
+    if table.empty or not (columns | {"Model", "Task", "InputSHA256"}).issubset(table.columns):
+        raise ValueError(f"Incomplete model execution inventory: {path}")
+    models = table["Model"].tolist()
+    if (table[["Model", "Status", "FinalFitStatus", "OOFStatus"]].isna().any().any()
+            or not set(models).issubset(supported_models(task)) or not table["Model"].is_unique
+            or not table["Task"].eq(task).fillna(False).all()
+            or not table["InputSHA256"].eq(file_sha256(dataset)).fillna(False).all()):
+        raise ValueError(f"Invalid model, task or input identity in execution inventory: {path}")
+    records = {}
+    for row in table.to_dict("records"):
+        model = row["Model"]
+        counts = [str(row[name]) for name in ("EvaluatedSamples", "EvaluatedFolds")]
+        if any(not re.fullmatch(r"[0-9]+", count) for count in counts):
+            raise ValueError(f"{model}: invalid evaluation counts in {path}")
+        samples, folds = map(int, counts)
+        fit, oof = row["FinalFitStatus"], row["OOFStatus"]
+        fit_reason = "" if pd.isna(row["FinalFitReason"]) else str(row["FinalFitReason"])
+        reason = "" if pd.isna(row["Reason"]) else str(row["Reason"])
+        available = fit == "available" or oof != "UNAVAILABLE_OOF"
+        if (fit not in MODEL_FIT_STATES or oof not in {"COMPLETE_OOF", "PARTIAL_VALID_OOF", "UNAVAILABLE_OOF"}
+                or row["Status"] != ("available" if available else fit)
+                or (fit != "available" and not fit_reason.strip())
+                or (not available and reason != fit_reason)
+                or (oof == "UNAVAILABLE_OOF" and (samples or folds))
+                or (oof != "UNAVAILABLE_OOF" and not 1 <= folds <= samples)):
+            raise ValueError(f"{model}: inconsistent model availability in {path}")
+        records[model] = dict(OOFStatus=oof, FinalFitStatus=fit, FinalFitReason=fit_reason,
+                              EvaluatedSamples=samples, EvaluatedFolds=folds)
+    available_models = [model for model, row in zip(models, table["Status"]) if row == "available"]
+    if requested is not None:
+        if models != requested or retained != available_models:
+            raise ValueError(f"Requested or retained model list disagrees with execution inventory: {path}")
+    elif retained not in (available_models, models):
+        raise ValueError(f"Workflow model list disagrees with execution inventory: {path}")
+    return records
+
+
+def _scientific_availability_tables(prefix: str | None, task: str):
+    """Report exceptional coverage using the same validators as the model and SHAP handoffs."""
+    from core.workflow_tasks import (
+        _classification_model_keys, _model_artifact, _model_completion_files, _regression_model_keys,
+        _validate_completed_model_outputs,
+    )
+    from engines.report.publication_export import (
+        _group_recommendation_required, _model_shap_source, _rejected_report_shap_models, _report_model_key,
+        _shap_blocked,
+    )
+
+    if not prefix:
+        return []
+    root = Path.cwd()
+    workflow = root / "workflow" / f"{prefix}_workflow_manifest.csv"
+    dataset = root / "workflow" / "input" / f"{prefix}_input.csv"
+    if not workflow.is_file() or not dataset.is_file():
+        return []  # Historical/localized reports need not include workflow input provenance.
+    params = _manifest_parameters(_read_csv(str(workflow)))
+    if params.get("Task") != task:
+        return []
+
+    def manifest_models(name):
+        models = [_report_model_key(model, task) for model in params.get(name, "").split(";") if model]
+        if None in models or len(set(models)) != len(models):
+            raise ValueError(f"Invalid {name} model identities: {workflow}")
+        return models
+
+    retained = manifest_models("Models")
+    requested = manifest_models("RequestedModels") if "RequestedModels" in params else None
+    status = _report_model_execution_status(root / task / f"{prefix}_model_execution_status.csv",
+                                            dataset, task, retained, requested)
+    models = list(status) if status else retained
+    keys = (_classification_model_keys if task == "classification" else _regression_model_keys)(models)
+    manifests = {}
+    for model, key in zip(models, keys):
+        name, predictions, _, _ = _model_completion_files(prefix, task, model, key)
+        path = _model_artifact(root / task, model, name, required=False)
+        if path is not None:
+            manifests[model] = (path, _read_json(str(path)))
+        elif model in status:
+            row = status[model]
+            if row["OOFStatus"] != "UNAVAILABLE_OOF" or row["FinalFitStatus"] == "available":
+                raise ValueError(f"Missing prediction manifest for requested model {model}: {workflow}")
+            directory = root / task / model
+            stems = {name.removesuffix("_manifest.json"), predictions.removesuffix("_predictions.csv"),
+                     f"{prefix}_{key}"}
+            if (directory.is_symlink() or (directory.exists() and not directory.is_dir())
+                    or any(directory.glob(f"{prefix}_*"))
+                    or any(next((root / task).glob(f"{stem}_*"), None) is not None for stem in stems)):
+                raise ValueError(f"{model}: unexpected model artifacts without a prediction manifest")
+    limited_manifest = any(
+        m.get("evaluation_coverage", {}).get("status") in {"UNAVAILABLE_OOF", "PARTIAL_VALID_OOF"}
+        or m.get("final_fit", {}).get("status", "available") != "available" for _, m in manifests.values()
+    )
+    limited_status = any(row["OOFStatus"] != "COMPLETE_OOF" or row["FinalFitStatus"] != "available"
+                         for row in status.values())
+    if not (limited_manifest or limited_status):
+        return []  # Keep ordinary report layout unchanged.
+    fit_count = oof_count = shap_count = biomarker_folds = exploratory = 0
+    model_rows, reasons = [], []
+    for model in models:
+        if model in manifests:
+            path, manifest = manifests[model]
+            info = _validate_completed_model_outputs(path.parent, prefix, [model], task, dataset, {}, [model])[model]
+            if model in status and any(info[name] != value for name, value in status[model].items()):
+                raise ValueError(f"{model}: execution status contradicts prediction evidence: {path}")
+        else:
+            if model not in status:
+                raise ValueError(f"Missing prediction manifest for requested model {model}: {workflow}")
+            info, manifest = status[model], {}  # Publisher may record an isolated failure without model artifacts.
+        fit = info["FinalFitStatus"] == "available"
+        oof = info["OOFStatus"]
+        fold_count = info["EvaluatedFolds"]
+        fit_count += fit
+        oof_count += fold_count > 0
+        biomarker_folds += info.get("BiomarkerFolds", 0)
+        shap_status = "Unavailable"
+        shap_scope = "-"
+        if fit:
+            shap_dir = root / f"{task}_shap" / model
+            source = _model_shap_source(shap_dir, prefix, ("_shap_values.csv",))
+            if source is not None and not _shap_blocked(
+                _rejected_report_shap_models(root, prefix, task, model=model), model, "global"
+            ):
+                evidence = _read_csv(str(source))
+                if (not evidence.empty and {"FeatureRole", "MeanAbsSHAP", "IsTrueSHAP"}.issubset(evidence)
+                        and evidence["IsTrueSHAP"].eq(True).fillna(False).all()):
+                    proteins = evidence.loc[evidence["FeatureRole"].eq("BIOMARKER"), "MeanAbsSHAP"]
+                    if not proteins.empty and proteins.notna().all():
+                        shap_count += 1
+                        exploratory += oof == "UNAVAILABLE_OOF"
+                        shap_status = "Available (zero protein SHAP)" if proteins.eq(0).all() else "Available"
+                        shap_scope = "Exploratory final model" if oof == "UNAVAILABLE_OOF" else "Final model"
+        label = _pretty_model_name(model)
+        model_rows.append((label, "Available" if fit else "Unavailable",
+                           {"COMPLETE_OOF": "Available", "PARTIAL_VALID_OOF": "Partial",
+                            "UNAVAILABLE_OOF": "Unavailable"}[oof], fold_count, shap_status, shap_scope))
+        details = []
+        if not fit:
+            details.append(f"Final fitting: {info['FinalFitReason']}")
+        if oof != "COMPLETE_OOF":
+            coverage = manifest.get("evaluation_coverage")
+            if coverage is None:
+                causes = {info["FinalFitReason"]: None}
+            else:
+                causes = dict.fromkeys(fold["reason"] for fold in coverage["folds"] if fold["status"] != "available")
+                if coverage.get("reason"):
+                    causes[coverage["reason"]] = None
+            details.append("OOF: " + "; ".join(causes))
+        if details:
+            reasons.append((label, " ".join(details)))
+
+    summary_path = _find_csv("consensus_biomarker_summary.csv", prefix)
+    from engines.reliability.biomarker_reliability import read_biomarker_analysis
+
+    analysis = read_biomarker_analysis(_read_csv(summary_path))
+    recommendation_path = _find_csv("recommended_biomarkers.csv", prefix)
+    recommendation = _read_csv(recommendation_path)
+    if _group_recommendation_required(root, prefix):
+        if not recommendation_path:
+            raise ValueError(f"Missing canonical Recommendation for {prefix}.")
+        if recommendation.empty:
+            from core.selected_proteins import eligible_selected_proteins
+
+            eligible_selected_proteins(recommendation, (), 0)  # Header-only still has a required evidence schema.
+    benchmark = _read_json(_find_json(f"{task}_best_model_summary.json", prefix))
+    n = len(models)
+    overview = [
+        ("Final model fitting", f"Available for {fit_count} of {n} requested models."),
+        ("Out-of-fold performance", f"Available (including partial) for {oof_count} of {n} requested models."
+         if oof_count else f"Unavailable for all {n} requested models."),
+        ("Overall Benchmark", ("Unavailable: " + str(benchmark.get("Reason") or "No held-out model metrics."))
+         if benchmark.get("ComparisonScope") == "unavailable" or not oof_count else "See held-out Benchmark evidence."),
+        ("Individual SHAP analysis", f"Available for {shap_count} of {fit_count} fitted models."),
+        ("Consensus biomarker analysis", "Unavailable" if analysis and analysis[0] == "unavailable"
+         else "Not applicable to single-model evidence" if analysis and analysis[0] == "single_model"
+         else "See model-selection evidence" if analysis else "Not recorded"),
+        ("Biomarker stability", "Unavailable: no valid outer-fold biomarker evidence." if not biomarker_folds
+         else "See valid outer-fold biomarker evidence."),
+        ("Integrated biomarker recommendation", "Not recorded" if not recommendation_path else
+         "Unavailable: no eligible Recommendation rows." if recommendation.empty else "See Recommendation evidence."),
+    ]
+    _, coexpression_note = _coexpression_report_item(prefix)
+    if coexpression_note:
+        overview.append(("Coexpression", coexpression_note))
+    ppi = _read_csv(_find_csv("ppi_expansion_diagnostics.csv", prefix))
+    if len(ppi) == 1 and ppi.iloc[0].get("ExpansionRetrievalStatus") == "no_eligible_seeds":
+        overview.append(("PPI", "No eligible recommended seeds; biological absence is not inferred."))
+    caption = ("SHAP evidence scope: Exploratory full-development-cohort attribution for fitted models with "
+               "no held-out evaluation. These attributions explain the fitted model; they do not establish "
+               "independently validated predictive performance or biomarker generalizability.") if exploratory else ""
+    return [
+        ("Scientific Evidence Availability", pd.DataFrame(overview, columns=["Evidence", "Availability"]), caption),
+        ("Individual Model Availability", pd.DataFrame(
+            model_rows, columns=["Model", "Final fit", "OOF", "OOF folds", "SHAP", "SHAP scope"]), ""),
+        ("Model Feasibility Details", pd.DataFrame(reasons, columns=["Model", "Recorded reason"]), ""),
+    ]
+
+
+_LIMITATIONS_TITLE = "Scientific Evidence Availability and Limitations"
+_EXPLORATORY_SHAP_CAPTION = "Exploratory final-model attribution; held-out performance unavailable."
+
+
+def _exploratory_shap_models(tables):
+    if not tables:
+        return set()
+    models = tables[1][1]
+    return set(models.loc[models["SHAP scope"].eq("Exploratory final model"), "Model"])
+
+
+def _report_interpretation_items(prefix, model, task, exploratory):
+    items = _model_interpretability_items(prefix, model, task, isolate=True)
+    if _pretty_model_name(model) not in exploratory:
+        return items
+    # Prefer the main overview panel and the separate class presentation.
+    overview, grouped, historical = _interpretation_page_items(
+        [item for item in items if _is_report_png(item[0])]
+    )
+    labelled = set([next((item for item in overview if "SHAP" in item[1]), None), *(grouped or historical[:1])])
+    return [
+        (path, title, f"{caption} {_EXPLORATORY_SHAP_CAPTION}")
+        if (path, title, caption) in labelled else (path, title, caption)
+        for path, title, caption in items
+    ]
+
+
+def _grouped_feasibility_reasons(reasons, task):
+    from engines.report.publication_export import _report_model_key
+
+    grouped = {}
+    for model, reason in reasons.itertuples(index=False, name=None):
+        fit_reason, _, oof_reason = reason.partition(" OOF: ")
+        if reason.startswith("OOF: "):
+            fit_reason, oof_reason = "", reason.removeprefix("OOF: ")
+        for scope, text in (("Final fitting", fit_reason.removeprefix("Final fitting: ")), ("OOF", oof_reason)):
+            if not text:
+                continue
+            owner, separator, body = text.partition(": ")
+            if separator and _pretty_model_name(_report_model_key(owner, task) or "") == model:
+                text = body  # The owning model is already named in this entry.
+            grouped.setdefault((scope, text), []).append(model)
+    return [f"{scope} ({', '.join(models)}): {reason}" for (scope, reason), models in grouped.items()]
+
+
+def _limitations_blocks(availability, deferred):
+    """Render complete verified data, grouping only identical feasibility explanations."""
+    remaining = dict(deferred)
+    for task, tables in availability.items():
+        if not tables:
+            continue
+        (_, overview, caption), (_, models, _), (_, reasons, _) = tables
+        if len(availability) > 1:
+            yield "heading", task.title()
+        fits = models["Final fit"].eq("Available").sum()
+        shap = models["SHAP scope"].ne("-").sum()
+        oof = models["OOF folds"].gt(0).sum()
+        yield "text", (f"Requested models: {len(models)}; Final fitted models: {fits}; "
+                       f"OOF-evaluated models: {oof}; Individual SHAP models: {shap}.")
+        for evidence, result in overview.itertuples(index=False, name=None):
+            if evidence in {"Final model fitting", "Individual SHAP analysis"}:
+                continue
+            key = f"{task.title()} Overall Benchmark" if evidence == "Overall Benchmark" else evidence
+            if key in remaining:
+                result = remaining.pop(key)
+            yield "text", f"{evidence}: {result}"
+        yield "heading", "Individual Model Availability"
+        yield "table", models.drop(columns="SHAP scope")
+        if caption:
+            labels = [model for model in models["Model"] if model in _exploratory_shap_models(tables)]
+            yield "text", f"{caption} Applies to: {', '.join(labels)}."
+        if not reasons.empty:
+            yield "heading", "Model Feasibility Details"
+            for line in _grouped_feasibility_reasons(reasons, task):
+                yield "text", line
+    for label, reason in remaining.items():
+        yield "text", f"{label}: {reason}"
+
+
+def _measured_lines(value, width, measure):
+    """Wrap in the renderer's physical units, including identifiers without spaces."""
+    lines = []
+    for paragraph in value.split("\n"):
+        line = ""
+        for word in paragraph.split():
+            candidate = f"{line} {word}" if line else word
+            if measure(candidate) <= width:
+                line = candidate
+                continue
+            if line:
+                lines.append(line)
+            while measure(word) > width:
+                end = next(i for i in range(1, len(word) + 1) if measure(word[:i]) > width) - 1
+                end = max(1, end)
+                lines.append(word[:end])
+                word = word[end:]
+            line = word
+        lines.append(line)
+    return lines
+
+
+def _layout_limitations(blocks, measure, width, height):
+    """Lay out this appendix only, in points, using the drawing font's widths."""
+    pages = []
+    font, line, pad = 10, 13, 4
+    y = 0
+
+    def new_page():
+        nonlocal y
+        title = _LIMITATIONS_TITLE + (" (continued)" if pages else "")
+        pages.append([("text", 0, 0, title, 15, True)])
+        y = 25
+
+    def text(lines, size, bold=False):
+        nonlocal y
+        for value in lines:
+            if y + line > height:
+                new_page()
+            pages[-1].append(("text", 0, y, value, size, bold))
+            y += line
+
+    def cells(values, widths, bold=False):
+        return [_measured_lines(str(value), w - 2 * pad, lambda s: measure(s, font, bold))
+                for value, w in zip(values, widths)]
+
+    def row(wrapped, widths, bold=False):
+        nonlocal y
+        row_h = line * max(map(len, wrapped)) + 2 * pad
+        x = 0
+        for values, w in zip(wrapped, widths):
+            pages[-1].append(("rect", x, y, w, row_h))
+            for index, value in enumerate(values):
+                pages[-1].append(("text", x + pad, y + pad + index * line, value, font, bold))
+            x += w
+        y += row_h
+
+    for kind, value in blocks:
+        if not pages:
+            new_page()
+        if kind == "table":
+            widths = [width * fraction for fraction in (.27, .15, .15, .10, .33)]
+            header = cells(value.columns, widths, bold=True)
+            header_h = line * max(map(len, header)) + 2 * pad
+            need_header = True
+            for values in value.itertuples(index=False, name=None):
+                wrapped = cells(values, widths)
+                if y + (header_h if need_header else 0) + line * max(map(len, wrapped)) + 2 * pad > height:
+                    new_page()
+                    need_header = True
+                if need_header:
+                    row(header, widths, bold=True)
+                    need_header = False
+                capacity = int((height - y - 2 * pad) // line)
+                while max(map(len, wrapped)) > capacity:
+                    row([cell[:capacity] for cell in wrapped], widths)
+                    wrapped = [cell[capacity:] for cell in wrapped]
+                    new_page()
+                    row(header, widths, bold=True)
+                    capacity = int((height - y - 2 * pad) // line)
+                row(wrapped, widths)
+            y += 6
+        else:
+            bold = kind == "heading"
+            if bold and y + 5 * line > height:
+                new_page()
+            size = 11 if bold else font
+            text(_measured_lines(value, width, lambda s: measure(s, size, bold)), size, bold)
+            y += 3
+    return pages
+
+
+def _add_limitations(pdf, availability, deferred):
+    points = 72 / 25.4
+    left, right, bottom = pdf.l_margin, pdf.r_margin, pdf.b_margin
+
+    def measure(value, size, bold):
+        pdf.set_font("Arial", "B" if bold else "", size)
+        return pdf.get_string_width(value) * points
+
+    pages = _layout_limitations(_limitations_blocks(availability, deferred), measure,
+                                (210 - left - right) * points, (297 - 28 - bottom) * points)
+    for page in pages:
+        pdf.add_page(orientation="P", **({"format": "A4"} if _fpdf_supports_custom_pages() else {}))
+        for kind, x, y, *args in page:
+            x, y = left + x / points, 28 + y / points
+            if kind == "rect":
+                pdf.rect(x, y, args[0] / points, args[1] / points)
+            else:
+                value, size, bold = args
+                pdf.set_font("Arial", "B" if bold else "", size)
+                # Draw measured lines directly; multi_cell would wrap again using c_margin.
+                FPDF.text(pdf, x, y + size / points, value)
+
+
+def _matplotlib_limitations(pdf, availability, deferred):
+    import matplotlib.pyplot as plt
+    from matplotlib.font_manager import FontProperties
+    from matplotlib.patches import Rectangle
+    from matplotlib.textpath import TextToPath
+
+    metrics = TextToPath()
+
+    def font(size, bold):
+        return FontProperties(family="DejaVu Sans", size=size, weight="bold" if bold else "normal")
+
+    def measure(value, size, bold):
+        return metrics.get_text_width_height_descent(value, font(size, bold), ismath=False)[0]
+
+    w, h, margin = 8.27 * 72, 11.69 * 72, 34
+    for page in _layout_limitations(_limitations_blocks(availability, deferred), measure, w - 2 * margin, h - 2 * margin):
+        fig = plt.figure(figsize=(w / 72, h / 72))
+        try:
+            for kind, x, y, *args in page:
+                x, y = (margin + x) / w, 1 - (margin + y) / h
+                if kind == "rect":
+                    fig.add_artist(Rectangle((x, y - args[1] / h), args[0] / w, args[1] / h,
+                                             transform=fig.transFigure, fill=False, linewidth=.45))
+                else:
+                    value, size, bold = args
+                    fig.text(x, y, value, va="top", fontproperties=font(size, bold), parse_math=False)
+            _save_pdf_page(pdf, fig)
+        finally:
+            plt.close(fig)
+
+
 def _open_report_pdf(output: str):
     from matplotlib.backends.backend_pdf import PdfPages
 
@@ -1832,13 +2267,15 @@ def _open_report_pdf(output: str):
 
 def _build_report_with_matplotlib(prefix: str | None, output: str, *, offline: bool = False) -> None:
     tasks = _report_tasks(prefix)
+    availability = {task: _scientific_availability_tables(prefix, task) for task in tasks}
+    deferred = []
     with _open_report_pdf(output) as pdf:
-        _matplotlib_cover_page(pdf, prefix)
+        _matplotlib_cover_page(pdf, prefix, availability=availability)
         _matplotlib_figure_pages(pdf, "Dataset Overview", _dataset_overview_items(prefix), per_page=1)
         _matplotlib_figure_pages(pdf, "Exploratory Analysis", _exploratory_report_items(prefix), per_page=2)
         for task in tasks:
-            _matplotlib_benchmark_pages(pdf, prefix, task)
-            _matplotlib_model_pages(pdf, prefix, task)
+            _matplotlib_benchmark_pages(pdf, prefix, task, deferred=deferred)
+            _matplotlib_model_pages(pdf, prefix, task, exploratory=_exploratory_shap_models(availability[task]))
         _matplotlib_figure_pages(pdf, "Biomarker Reproducibility Across Models", _global_stability_items(prefix), per_page=2)
         _matplotlib_figure_pages(pdf, "Archived Biomarker Attribution", _archived_attribution_items(prefix), per_page=2)
         _matplotlib_figure_pages(pdf, "Consensus Model Selection", _consensus_selection_items(prefix), per_page=1)
@@ -1851,17 +2288,17 @@ def _build_report_with_matplotlib(prefix: str | None, output: str, *, offline: b
         )
         for title, table, caption in _group_recommendation_report_tables(prefix):
             _matplotlib_table_page(pdf, title, table, caption, max_rows=10)
-        coexpression_figure, coexpression_note = _coexpression_report_item(prefix)
+        coexpression_figure, coexpression_note, ppi, retrieval = _network_report_content(prefix, deferred)
         if coexpression_figure:
             _matplotlib_figure_pages(pdf, "Selected Protein Coexpression", [coexpression_figure], per_page=1)
         elif coexpression_note:
             _matplotlib_table_page(pdf, "Selected Protein Coexpression", pd.DataFrame([{"Result": coexpression_note}]), "")
-        _matplotlib_figure_pages(pdf, "Biological Network Interpretation", _ppi_items(prefix), per_page=1)
-        retrieval = _ppi_retrieval_summary(prefix)
+        _matplotlib_figure_pages(pdf, "Biological Network Interpretation", ppi, per_page=1)
         if retrieval:
             _matplotlib_table_page(pdf, "PPI Retrieval and Seed Evidence",
                                    pd.DataFrame(retrieval, columns=["Item", "Value"]), _PPI_RETRIEVAL_CAPTION)
         _matplotlib_final_biomarker_summary(pdf, prefix, offline=offline)
+        _matplotlib_limitations(pdf, availability, deferred)
 
 
 def _save_pdf_page(pdf, fig) -> None:
@@ -1871,7 +2308,7 @@ def _save_pdf_page(pdf, fig) -> None:
         pdf.savefig(fig)
 
 
-def _matplotlib_cover_page(pdf, prefix: str | None) -> None:
+def _matplotlib_cover_page(pdf, prefix: str | None, *, availability=None) -> None:
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(8.27, 11.69))
@@ -1880,7 +2317,7 @@ def _matplotlib_cover_page(pdf, prefix: str | None) -> None:
     ax.text(0.5, 0.67, "Analysis Overview", ha="center", fontsize=15, fontweight="bold")
     if prefix:
         ax.text(0.5, 0.62, f"Run: {prefix}", ha="center", fontsize=11, fontweight="bold")
-    ax.text(0.08, .54, _analysis_overview(prefix), fontsize=11, va="top", linespacing=1.5)
+    ax.text(0.08, .54, _analysis_overview(prefix, availability=availability), fontsize=11, va="top", linespacing=1.5)
     _save_pdf_page(pdf, fig)
     plt.close(fig)
 
@@ -2160,12 +2597,22 @@ def _benchmark_report_content(prefix, task):
     if figures and note:
         path, title, caption = figures[0]
         figures[0] = path, title, f"{caption} {note}"
-    return figures, note
+    empty = (summary.get("ComparisonScope") == "unavailable" and not figures
+             and not summary.get("BestModel") and not summary.get("Metrics")
+             and not any(not _read_csv(path).empty for path in (
+                 paths["comparison_csv"], paths["ranking_csv"],
+                 *(_find_csv(f"{task}_{suffix}.csv", prefix) for suffix in
+                   ("individual_oof_metrics", "group_oof_metrics", "descriptive_group_metrics")),
+             )))
+    return figures, note, (str(summary.get("Reason") or "No held-out model metrics.") if empty else None)
 
 
-def _matplotlib_benchmark_pages(pdf, prefix: str | None, task: str) -> None:
+def _matplotlib_benchmark_pages(pdf, prefix: str | None, task: str, *, deferred=None) -> None:
     title = f"{task.title()} Overall Benchmark"
-    figures, note = _benchmark_report_content(prefix, task)
+    figures, note, absent = _benchmark_report_content(prefix, task)
+    if absent and deferred is not None:
+        deferred.append((title, f"Unavailable: {absent}"))
+        return
     if figures:
         _matplotlib_figure_pages(pdf, title, figures, per_page=1)
     elif note:
@@ -2212,7 +2659,7 @@ def _matplotlib_benchmark_ranking_page(pdf, section: str, figures: list[tuple[st
             plt.close(fig)
 
 
-def _matplotlib_model_pages(pdf, prefix: str | None, task: str) -> None:
+def _matplotlib_model_pages(pdf, prefix: str | None, task: str, *, exploratory=()) -> None:
     pages = _structured_model_pages(prefix, task)
     section = "Classification Individual Models" if task == "classification" else "Regression Individual Models"
     for model, model_pages in pages.items():
@@ -2224,7 +2671,7 @@ def _matplotlib_model_pages(pdf, prefix: str | None, task: str) -> None:
         _matplotlib_interpretation_pages(
             pdf,
             f"{section}: {label} SHAP & Stability",
-            _model_interpretability_items(prefix, model, task, isolate=True),
+            _report_interpretation_items(prefix, model, task, exploratory),
         )
     for title, table, caption in _archived_pooled_fallback(prefix, task, pages):
         _matplotlib_table_page(pdf, title, table, caption, max_rows=16)
@@ -2245,7 +2692,7 @@ def _matplotlib_final_biomarker_summary(pdf, prefix: str | None, *, offline: boo
     )
 
 
-def _add_cover(pdf: PDFReport, prefix: str | None) -> None:
+def _add_cover(pdf: PDFReport, prefix: str | None, *, availability=None) -> None:
     pdf.add_page()
     pdf.set_font("Arial", "B", 24)
     pdf.cell(0, 18, "BiomarkerML Publication Report", 0, 1, "C")
@@ -2256,15 +2703,28 @@ def _add_cover(pdf: PDFReport, prefix: str | None) -> None:
         pdf.set_font("Arial", "B", 12)
         pdf._full_width_text(8, f"Run: {prefix}", align="C")
     pdf.ln(8)
-    pdf.text(_analysis_overview(prefix))
+    pdf.text(_analysis_overview(prefix, availability=availability))
 
 
-def _analysis_overview(prefix):
+def _analysis_overview(prefix, *, availability=None):
     summary = _workflow_summary_table(prefix)
     fields = {"Task", "Dataset", "Samples", "Original Protein Features", "Original Covariates",
               "Original Predictive Inputs", "Models", "Feature Selection", "Nested Cross Validation"}
-    lines = [textwrap.fill(f"{row.Item}: {row.Value}", 80)
-             for row in summary.itertuples(index=False) if row.Item in fields and row.Value]
+    inventory = next((tables[1][1] for tables in (availability or {}).values() if tables), None)
+    counts = []
+    if inventory is not None:
+        fitted = inventory["Final fit"].eq("Available")
+        available = fitted | inventory["OOF folds"].gt(0)
+        if not fitted.all():
+            counts = [f"Requested models: {len(inventory)}", f"Final fitted models: {fitted.sum()}"]
+            if available.sum() != fitted.sum():
+                counts.insert(1, f"Available models (final fit or OOF): {available.sum()}")
+    lines = []
+    for row in summary.itertuples(index=False):
+        if row.Item == "Models" and counts:
+            lines.extend(counts)
+        elif row.Item in fields and row.Value:
+            lines.append(textwrap.fill(f"{row.Item}: {row.Value}", 80))
     for title, file in (("Standard PPI", "Recommended_Figure_Status.csv"), ("Expanded PPI", "Expanded_Figure_Status.csv")):
         path = Path("Final/PPI") / file
         if _final_figure_index_for_run(prefix, None) is not None and path.is_file():
@@ -2280,9 +2740,12 @@ def _add_workflow_summary(pdf: PDFReport, prefix: str | None) -> None:
     pdf.add_key_value_page("Workflow Summary", rows, "Scientifically relevant workflow configuration for this BiomarkerML run.")
 
 
-def _add_benchmark_overview(pdf: PDFReport, prefix: str | None, task: str) -> None:
+def _add_benchmark_overview(pdf: PDFReport, prefix: str | None, task: str, *, deferred=None) -> None:
     title = f"{task.title()} Overall Benchmark"
-    figures, note = _benchmark_report_content(prefix, task)
+    figures, note, absent = _benchmark_report_content(prefix, task)
+    if absent and deferred is not None:
+        deferred.append((title, f"Unavailable: {absent}"))
+        return
     if figures:
         pdf.add_full_width_figure_pages(title, figures)
     elif note:
@@ -2312,7 +2775,7 @@ def _metric_label(value: str) -> str:
     return "R²" if str(value) == "R2" else str(value)
 
 
-def _add_individual_models(pdf: PDFReport, prefix: str | None, task: str) -> None:
+def _add_individual_models(pdf: PDFReport, prefix: str | None, task: str, *, exploratory=()) -> None:
     pages = _structured_model_pages(prefix, task)
     section = "Classification Individual Models" if task == "classification" else "Regression Individual Models"
     for model, model_pages in pages.items():
@@ -2323,7 +2786,7 @@ def _add_individual_models(pdf: PDFReport, prefix: str | None, task: str) -> Non
         pdf.add_figure_grid_pages(f"{section}: {label} Missingness", _presentation_missingness(prefix, model_pages), per_page=2)
         pdf.add_model_interpretation_pages(
             f"{section}: {label} SHAP & Stability",
-            _model_interpretability_items(prefix, model, task, isolate=True),
+            _report_interpretation_items(prefix, model, task, exploratory),
         )
     for title, table, caption in _archived_pooled_fallback(prefix, task, pages):
         pdf.add_table_page(title, table, caption, max_rows=16)
@@ -3107,7 +3570,60 @@ def _single_model_consensus_note(prefix: str | None) -> str:
     return "Consensus biomarker analysis was skipped because only one predictive model was executed."
 
 
-def _add_global_biomarker_sections(pdf: PDFReport, prefix: str | None) -> None:
+def _zero_seed_ppi_placeholder(prefix, retrieval):
+    status = dict(retrieval)
+    if (status.get("Expanded network status") != "no eligible seeds"
+            or status.get("Selected seeds") != "0" or status.get("Mapped seeds") != "0"):
+        return False
+    archived = bool(prefix) and _archived_report_task(Path("."), prefix) is not None
+    for network, name in (("ppi_network", "Recommended"), ("ppi_expanded_network", "Expanded")):
+        for kind, columns in (("nodes", {"Protein"}), ("edges", {"Source", "Target"})):
+            path = _find_csv(f"{network}_{kind}.csv", prefix)
+            if not path and archived:
+                candidate = Path("Final/PPI") / f"{name}_{kind.title()}.csv"
+                path = str(candidate) if candidate.is_file() else None
+            table = _read_csv(path)
+            if not columns.issubset(table.columns) or not table.empty:
+                return False
+    return True
+
+
+def _zero_seed_coexpression_note(prefix, note):
+    # The caller has already validated the current manifest or the Final archive binding.
+    live = Path("coexpression") / f"{prefix}_selected_coexpression_manifest.json"
+    if live.is_file():
+        manifest = _read_json(str(live))
+        if (manifest.get("analysis_mode") in {"selected_vs_coexpressed", "selected_vs_nonselected"}
+                and manifest.get("ResultStatus") == "no_eligible_seeds"
+                and manifest.get("ActualSelectedCount") == 0):
+            return note
+    elif _archived_report_task(Path("."), prefix) is not None:
+        path = Path("Final/Coexpression/Analysis_Availability.csv")
+        rows = _read_csv(str(path)) if path.is_file() else pd.DataFrame()
+        if len(rows) == 1:
+            row = rows.iloc[0].dropna()
+            if (row.get("AnalysisMode") in {"selected_vs_coexpressed", "selected_vs_nonselected"}
+                    and row.get("Status") == "no_eligible_seeds" and str(row.get("SelectedProteins")) == "0"):
+                return row.get("Reason") or note
+    return None
+
+
+def _network_report_content(prefix, deferred):
+    figure, note = _coexpression_report_item(prefix)
+    ppi = _ppi_items(prefix)  # Resolve and verify figures even when their placeholders are not embedded.
+    retrieval = _ppi_retrieval_summary(prefix)
+    if deferred is not None:
+        if not figure and note and (empty_note := _zero_seed_coexpression_note(prefix, note)):
+            deferred.append(("Coexpression", empty_note))
+            note = None
+        if _zero_seed_ppi_placeholder(prefix, retrieval):
+            deferred.append(("PPI", "No eligible recommended seeds (0 selected; 0 mapped). "
+                             "Biological absence of protein interactions is not inferred."))
+            ppi, retrieval = [], []
+    return figure, note, ppi, retrieval
+
+
+def _add_global_biomarker_sections(pdf: PDFReport, prefix: str | None, *, deferred=None) -> None:
     pdf.add_figure_pair_page("Biomarker Reproducibility Across Models", _global_stability_items(prefix))
     archived_attribution = _archived_attribution_items(prefix)
     if archived_attribution:
@@ -3119,13 +3635,13 @@ def _add_global_biomarker_sections(pdf: PDFReport, prefix: str | None) -> None:
     pdf.add_full_width_figure_pages("Recommended Biomarkers", recommended[:1])
     for title, table, caption in _group_recommendation_report_tables(prefix):
         pdf.add_table_page(title, table, caption, max_rows=10)
-    coexpression_figure, coexpression_note = _coexpression_report_item(prefix)
+    coexpression_figure, coexpression_note, ppi, retrieval = _network_report_content(prefix, deferred)
     if coexpression_figure:
         pdf.add_full_width_figure_pages("Selected Protein Coexpression", [coexpression_figure])
     elif coexpression_note:
         pdf.add_key_value_page("Selected Protein Coexpression", [("Result", coexpression_note)], "")
-    pdf.add_full_width_figure_pages("Biological Network Interpretation", _ppi_items(prefix))
-    if retrieval := _ppi_retrieval_summary(prefix):
+    pdf.add_full_width_figure_pages("Biological Network Interpretation", ppi)
+    if retrieval:
         pdf.add_key_value_page("PPI Retrieval and Seed Evidence", retrieval, _PPI_RETRIEVAL_CAPTION)
 
 
@@ -3433,14 +3949,17 @@ def _build_report(prefix: str | None, output: str, *, offline: bool, refresh_ppi
         return
     pdf = PDFReport()
     pdf.set_auto_page_break(auto=True, margin=12)
-    _add_cover(pdf, prefix)
+    availability = {task: _scientific_availability_tables(prefix, task) for task in _report_tasks(prefix)}
+    deferred = []
+    _add_cover(pdf, prefix, availability=availability)
     pdf.add_full_width_figure_pages("Dataset Overview", _dataset_overview_items(prefix))
     pdf.add_figure_pair_page("Exploratory Analysis", _exploratory_report_items(prefix))
-    for task in _report_tasks(prefix):
-        _add_benchmark_overview(pdf, prefix, task)
-        _add_individual_models(pdf, prefix, task)
-    _add_global_biomarker_sections(pdf, prefix)
+    for task, tables in availability.items():
+        _add_benchmark_overview(pdf, prefix, task, deferred=deferred)
+        _add_individual_models(pdf, prefix, task, exploratory=_exploratory_shap_models(tables))
+    _add_global_biomarker_sections(pdf, prefix, deferred=deferred)
     _add_final_biomarker_summary(pdf, prefix, offline=offline)
+    _add_limitations(pdf, availability, deferred)
     pdf.output(output)
     print(f"PDF report saved to {output}")
 
